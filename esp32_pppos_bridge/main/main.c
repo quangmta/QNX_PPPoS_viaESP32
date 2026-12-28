@@ -1,0 +1,119 @@
+#include <stdio.h>
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lwip/ip4_addr.h"
+#include "nvs_flash.h"
+#include "sdkconfig.h"
+
+#include "nat_portmap.h"
+#include "pppos_bridge.h"
+#include "wifi_manager.h"
+
+static const char *TAG = "main";
+
+static SemaphoreHandle_t s_state_lock = NULL;
+static volatile bool s_wifi_ready = false;
+static uint32_t s_wifi_ip_nbo = 0;
+static bool s_ppp_ready = false;
+static uint32_t s_ppp_our_ip_nbo = 0;
+static uint32_t s_kr260_ip_nbo = 0;
+
+static void update_forwarding_locked(void)
+{
+    if (s_wifi_ready && s_ppp_ready) {
+        nat_portmap_apply(s_wifi_ip_nbo, s_ppp_our_ip_nbo, s_kr260_ip_nbo);
+
+        ip4_addr_t wifi_ip = { .addr = s_wifi_ip_nbo };
+        ip4_addr_t kr_ip = { .addr = s_kr260_ip_nbo };
+        char wifi_str[16];
+        char kr_str[16];
+        ip4addr_ntoa_r(&wifi_ip, wifi_str, sizeof(wifi_str));
+        ip4addr_ntoa_r(&kr_ip, kr_str, sizeof(kr_str));
+
+#if CONFIG_BRIDGE_FWD_MODE_PORTMAP
+        ESP_LOGI(TAG, "=== BRIDGE READY ===");
+        ESP_LOGI(TAG, "  SSH : ssh -p %d qnxuser@%s", CONFIG_BRIDGE_FWD_SSH_EXT_PORT, wifi_str);
+        ESP_LOGI(TAG, "  SCP : scp -P %d <file> qnxuser@%s:/tmp/", CONFIG_BRIDGE_FWD_SSH_EXT_PORT, wifi_str);
+        ESP_LOGI(TAG, "  HTTP: http://%s:%d/", wifi_str, CONFIG_BRIDGE_FWD_HTTP_EXT_PORT);
+#else
+        ESP_LOGI(TAG, "=== BRIDGE READY (IP Routing) ===");
+        ESP_LOGI(TAG, "  Add route on PC toward %s via %s", kr_str, wifi_str);
+        ESP_LOGI(TAG, "  SSH : ssh qnxuser@%s", kr_str);
+        ESP_LOGI(TAG, "  HTTP: http://%s/", kr_str);
+#endif
+    } else {
+        nat_portmap_clear();
+    }
+}
+
+static void on_wifi_ip(bool up, uint32_t ip_nbo)
+{
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_wifi_ready = up;
+    s_wifi_ip_nbo = ip_nbo;
+    update_forwarding_locked();
+    xSemaphoreGive(s_state_lock);
+}
+
+static void on_ppp_link(bool up, uint32_t our_ip_nbo, uint32_t peer_ip_nbo)
+{
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_ppp_ready = up;
+    s_ppp_our_ip_nbo = our_ip_nbo;
+    s_kr260_ip_nbo = peer_ip_nbo;
+    update_forwarding_locked();
+    xSemaphoreGive(s_state_lock);
+}
+
+static void status_monitor_task(void *arg)
+{
+    (void)arg;
+    pppos_status_t st;
+    uint32_t prev_rx = 0;
+    uint32_t prev_tx = 0;
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(10000));
+        pppos_bridge_get_status(&st);
+
+        uint32_t rx_delta = st.rx_bytes - prev_rx;
+        uint32_t tx_delta = st.tx_bytes - prev_tx;
+        prev_rx = st.rx_bytes;
+        prev_tx = st.tx_bytes;
+
+        ESP_LOGI(TAG, "Status: Wi-Fi=%s PPP=%s | UART RX=%lu B (+%lu B/10s) TX=%lu B (+%lu B/10s)",
+                 s_wifi_ready ? "UP" : "DOWN",
+                 st.connected ? "UP" : "DOWN",
+                 (unsigned long)st.rx_bytes, (unsigned long)rx_delta,
+                 (unsigned long)st.tx_bytes, (unsigned long)tx_delta);
+    }
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "================================================");
+    ESP_LOGI(TAG, "  ESP32 Wi-Fi <-> PPPoS Bridge for KR260 QNX 8.0");
+    ESP_LOGI(TAG, "================================================");
+
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    s_state_lock = xSemaphoreCreateMutex();
+    configASSERT(s_state_lock != NULL);
+
+    ESP_ERROR_CHECK(wifi_manager_start(on_wifi_ip));
+    ESP_ERROR_CHECK(pppos_bridge_start(on_ppp_link));
+
+    xTaskCreate(status_monitor_task, "status_mon", 3072, NULL, 3, NULL);
+}

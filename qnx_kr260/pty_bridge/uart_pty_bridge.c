@@ -1,0 +1,462 @@
+/*
+ * uart_pty_bridge.c
+ *
+ * Pure POSIX read()/write() bridge between a custom QNX 8.0 PL UART device
+ * (e.g. /dev/pl_uart0) and a POSIX pseudo-terminal (PTY) slave so that QNX's
+ * FreeBSD-ported `ppp` utility can operate on the custom UART even when the
+ * PL UART driver does not implement termios (tcgetattr/tcsetattr), devctl,
+ * or select()/ionotify().
+ *
+ * Architecture:
+ *   QNX `ppp` <-> /dev/ppp_uart (symlink to /dev/ttypX) <-> [PTY master]
+ *             <-> uart_pty_bridge (2 pthreads: read/write) <-> /dev/pl_uart0
+ *             <-> ESP32 (PPPoS Client)
+ *
+ * Build (QNX 8.0 AArch64 target):
+ *   make
+ *
+ * Build (Linux host test build):
+ *   make linux
+ */
+
+#define _XOPEN_SOURCE 600
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DEFAULT_SYMLINK_PATH "/dev/ppp_uart"
+#define IO_BUF_SIZE          1024
+#define ZERO_READ_SLEEP_NS   1000000L /* 1 ms backoff if custom read() returns 0 */
+
+typedef struct {
+    int uart_fd;
+    int pty_fd;
+    const char *uart_path;
+    const char *symlink_path;
+    bool verbose_hex;
+    int stats_interval_sec;
+    volatile sig_atomic_t running;
+    volatile sig_atomic_t rx_done;
+    volatile sig_atomic_t tx_done;
+    uint64_t uart_rx_bytes;
+    uint64_t uart_tx_bytes;
+    uint64_t uart_rx_errs;
+    uint64_t uart_tx_errs;
+    pthread_mutex_t stats_lock;
+} bridge_ctx_t;
+
+static bridge_ctx_t *g_ctx = NULL;
+
+static void signal_handler(int signo)
+{
+    (void)signo;
+    if (g_ctx != NULL) {
+        g_ctx->running = 0;
+    }
+}
+
+static void wakeup_handler(int signo)
+{
+    (void)signo;
+}
+
+static void sleep_brief(long nsec)
+{
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = nsec;
+    nanosleep(&ts, NULL);
+}
+
+static void dump_hex(const char *dir, const uint8_t *buf, ssize_t len)
+{
+    ssize_t show = (len > 32) ? 32 : len;
+    fprintf(stderr, "[%s %zd B]", dir, len);
+    for (ssize_t i = 0; i < show; i++) {
+        fprintf(stderr, " %02x", buf[i]);
+    }
+    if (len > show) {
+        fprintf(stderr, " ...");
+    }
+    fprintf(stderr, "\n");
+}
+
+static int write_all(int fd, const uint8_t *buf, size_t len, volatile sig_atomic_t *running)
+{
+    size_t offset = 0;
+    while (offset < len && *running) {
+        ssize_t n = write(fd, buf + offset, len - offset);
+        if (n > 0) {
+            offset += (size_t)n;
+        } else if (n == 0) {
+            sleep_brief(ZERO_READ_SLEEP_NS);
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                sleep_brief(ZERO_READ_SLEEP_NS);
+                continue;
+            }
+            return -1;
+        }
+    }
+    return (offset == len) ? 0 : -1;
+}
+
+static void *uart_to_pty_thread(void *arg)
+{
+    bridge_ctx_t *ctx = (bridge_ctx_t *)arg;
+    uint8_t buf[IO_BUF_SIZE];
+
+    while (ctx->running) {
+        ssize_t n = read(ctx->uart_fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (ctx->verbose_hex) {
+                dump_hex("UART->PTY", buf, n);
+            }
+            if (write_all(ctx->pty_fd, buf, (size_t)n, &ctx->running) != 0) {
+                if (!ctx->running) {
+                    break;
+                }
+                if (errno == EIO) {
+                    /* No reader attached on PTY slave yet; wait briefly */
+                    sleep_brief(10 * ZERO_READ_SLEEP_NS);
+                    continue;
+                }
+                fprintf(stderr, "uart_to_pty: write(pty) failed: %s\n", strerror(errno));
+                pthread_mutex_lock(&ctx->stats_lock);
+                ctx->uart_rx_errs++;
+                pthread_mutex_unlock(&ctx->stats_lock);
+                sleep_brief(5 * ZERO_READ_SLEEP_NS);
+                continue;
+            }
+            pthread_mutex_lock(&ctx->stats_lock);
+            ctx->uart_rx_bytes += (uint64_t)n;
+            pthread_mutex_unlock(&ctx->stats_lock);
+        } else if (n == 0) {
+            /* Custom PL UART drivers may return 0 when RX FIFO is empty */
+            sleep_brief(ZERO_READ_SLEEP_NS);
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                sleep_brief(ZERO_READ_SLEEP_NS);
+                continue;
+            }
+            fprintf(stderr, "uart_to_pty: read(uart) failed: %s\n", strerror(errno));
+            pthread_mutex_lock(&ctx->stats_lock);
+            ctx->uart_rx_errs++;
+            pthread_mutex_unlock(&ctx->stats_lock);
+            sleep_brief(20 * ZERO_READ_SLEEP_NS);
+        }
+    }
+    ctx->rx_done = 1;
+    return NULL;
+}
+
+static void *pty_to_uart_thread(void *arg)
+{
+    bridge_ctx_t *ctx = (bridge_ctx_t *)arg;
+    uint8_t buf[IO_BUF_SIZE];
+
+    while (ctx->running) {
+        ssize_t n = read(ctx->pty_fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (ctx->verbose_hex) {
+                dump_hex("PTY->UART", buf, n);
+            }
+            if (write_all(ctx->uart_fd, buf, (size_t)n, &ctx->running) != 0) {
+                if (!ctx->running) {
+                    break;
+                }
+                fprintf(stderr, "pty_to_uart: write(uart) failed: %s\n", strerror(errno));
+                pthread_mutex_lock(&ctx->stats_lock);
+                ctx->uart_tx_errs++;
+                pthread_mutex_unlock(&ctx->stats_lock);
+                sleep_brief(20 * ZERO_READ_SLEEP_NS);
+                continue;
+            }
+            pthread_mutex_lock(&ctx->stats_lock);
+            ctx->uart_tx_bytes += (uint64_t)n;
+            pthread_mutex_unlock(&ctx->stats_lock);
+        } else if (n == 0) {
+            sleep_brief(5 * ZERO_READ_SLEEP_NS);
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                sleep_brief(ZERO_READ_SLEEP_NS);
+                continue;
+            }
+            if (errno == EIO) {
+                /* ppp closed/reopened slave side; keep master alive and wait */
+                sleep_brief(20 * ZERO_READ_SLEEP_NS);
+                continue;
+            }
+            fprintf(stderr, "pty_to_uart: read(pty) failed: %s\n", strerror(errno));
+            pthread_mutex_lock(&ctx->stats_lock);
+            ctx->uart_tx_errs++;
+            pthread_mutex_unlock(&ctx->stats_lock);
+            sleep_brief(20 * ZERO_READ_SLEEP_NS);
+        }
+    }
+    ctx->tx_done = 1;
+    return NULL;
+}
+
+static int configure_pty_slave_raw(const char *slave_path)
+{
+    int sfd = open(slave_path, O_RDWR | O_NOCTTY);
+    if (sfd < 0) {
+        fprintf(stderr, "open(%s) failed: %s\n", slave_path, strerror(errno));
+        return -1;
+    }
+
+    struct termios tio;
+    if (tcgetattr(sfd, &tio) == 0) {
+        /* Configure raw 8N1 mode so PPP binary frames pass unmodified */
+        tio.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP |
+                                   INLCR | IGNCR | ICRNL | IXON | IXOFF | IXANY);
+        tio.c_oflag &= (tcflag_t)~OPOST;
+        tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+        tio.c_cflag |= (tcflag_t)(CS8 | CREAD | CLOCAL);
+        tio.c_cc[VMIN] = 1;
+        tio.c_cc[VTIME] = 0;
+        if (tcsetattr(sfd, TCSANOW, &tio) != 0) {
+            fprintf(stderr, "warning: tcsetattr(%s) failed: %s\n",
+                    slave_path, strerror(errno));
+        }
+    } else {
+        fprintf(stderr, "warning: tcgetattr(%s) failed: %s\n",
+                slave_path, strerror(errno));
+    }
+
+    close(sfd);
+    return 0;
+}
+
+static void print_stats(bridge_ctx_t *ctx)
+{
+    pthread_mutex_lock(&ctx->stats_lock);
+    uint64_t rx = ctx->uart_rx_bytes;
+    uint64_t tx = ctx->uart_tx_bytes;
+    uint64_t rx_err = ctx->uart_rx_errs;
+    uint64_t tx_err = ctx->uart_tx_errs;
+    pthread_mutex_unlock(&ctx->stats_lock);
+
+    fprintf(stdout,
+            "[stats] uart_rx=%llu B (err=%llu) | uart_tx=%llu B (err=%llu)\n",
+            (unsigned long long)rx, (unsigned long long)rx_err,
+            (unsigned long long)tx, (unsigned long long)tx_err);
+    fflush(stdout);
+}
+
+static void usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage: %s -u <uart_device> [-l <symlink_path>] [-s <stats_sec>] [-v] [-h]\n"
+            "\n"
+            "Options:\n"
+            "  -u <uart_device>   Path to custom PL UART device (e.g. /dev/pl_uart0)\n"
+            "  -l <symlink_path>  Symlink pointing to PTY slave (default: %s)\n"
+            "  -s <stats_sec>     Print byte counters every N seconds (default: 0=exit only)\n"
+            "  -v                 Verbose hex dump of first 32 bytes per read\n"
+            "  -h                 Show this help\n",
+            prog, DEFAULT_SYMLINK_PATH);
+}
+
+int main(int argc, char *argv[])
+{
+    bridge_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.uart_fd = -1;
+    ctx.pty_fd = -1;
+    ctx.symlink_path = DEFAULT_SYMLINK_PATH;
+    ctx.running = 1;
+    pthread_mutex_init(&ctx.stats_lock, NULL);
+
+    int opt;
+    while ((opt = getopt(argc, argv, "u:l:s:vh")) != -1) {
+        switch (opt) {
+        case 'u':
+            ctx.uart_path = optarg;
+            break;
+        case 'l':
+            ctx.symlink_path = optarg;
+            break;
+        case 's':
+            ctx.stats_interval_sec = atoi(optarg);
+            if (ctx.stats_interval_sec < 0) {
+                ctx.stats_interval_sec = 0;
+            }
+            break;
+        case 'v':
+            ctx.verbose_hex = true;
+            break;
+        case 'h':
+        default:
+            usage(argv[0]);
+            return (opt == 'h') ? 0 : 1;
+        }
+    }
+
+    if (ctx.uart_path == NULL) {
+        fprintf(stderr, "Error: -u <uart_device> is required.\n\n");
+        usage(argv[0]);
+        return 1;
+    }
+
+    /* Open custom PL UART strictly with POSIX flags; do NOT call termios on it */
+    ctx.uart_fd = open(ctx.uart_path, O_RDWR);
+    if (ctx.uart_fd < 0) {
+        fprintf(stderr, "Error: failed to open UART device '%s': %s\n",
+                ctx.uart_path, strerror(errno));
+        return 1;
+    }
+
+    /* Allocate PTY master/slave pair */
+    ctx.pty_fd = posix_openpt(O_RDWR | O_NOCTTY);
+    if (ctx.pty_fd < 0) {
+        fprintf(stderr, "Error: posix_openpt() failed: %s\n", strerror(errno));
+        close(ctx.uart_fd);
+        return 1;
+    }
+
+    if (grantpt(ctx.pty_fd) != 0 || unlockpt(ctx.pty_fd) != 0) {
+        fprintf(stderr, "Error: grantpt()/unlockpt() failed: %s\n", strerror(errno));
+        close(ctx.pty_fd);
+        close(ctx.uart_fd);
+        return 1;
+    }
+
+    const char *slave_path = ptsname(ctx.pty_fd);
+    if (slave_path == NULL) {
+        fprintf(stderr, "Error: ptsname() failed: %s\n", strerror(errno));
+        close(ctx.pty_fd);
+        close(ctx.uart_fd);
+        return 1;
+    }
+
+    if (configure_pty_slave_raw(slave_path) != 0) {
+        close(ctx.pty_fd);
+        close(ctx.uart_fd);
+        return 1;
+    }
+
+    /* Replace stale symlink if present */
+    if (ctx.symlink_path != NULL && ctx.symlink_path[0] != '\0') {
+        struct stat st;
+        if (lstat(ctx.symlink_path, &st) == 0) {
+            if (!S_ISLNK(st.st_mode)) {
+                fprintf(stderr, "Error: '%s' exists and is not a symlink.\n",
+                        ctx.symlink_path);
+                close(ctx.pty_fd);
+                close(ctx.uart_fd);
+                return 1;
+            }
+            unlink(ctx.symlink_path);
+        }
+        if (symlink(slave_path, ctx.symlink_path) != 0) {
+            fprintf(stderr, "Error: symlink(%s -> %s) failed: %s\n",
+                    ctx.symlink_path, slave_path, strerror(errno));
+            close(ctx.pty_fd);
+            close(ctx.uart_fd);
+            return 1;
+        }
+    }
+
+    fprintf(stdout, "uart_pty_bridge ready:\n");
+    fprintf(stdout, "  PL UART   : %s\n", ctx.uart_path);
+    fprintf(stdout, "  PTY slave : %s\n", slave_path);
+    fprintf(stdout, "  Symlink   : %s\n", ctx.symlink_path);
+    fflush(stdout);
+
+    g_ctx = &ctx;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    struct sigaction sa_wake;
+    memset(&sa_wake, 0, sizeof(sa_wake));
+    sa_wake.sa_handler = wakeup_handler;
+    sigemptyset(&sa_wake.sa_mask);
+    sigaction(SIGUSR1, &sa_wake, NULL);
+
+    signal(SIGPIPE, SIG_IGN);
+
+    pthread_t th_rx, th_tx;
+    if (pthread_create(&th_rx, NULL, uart_to_pty_thread, &ctx) != 0 ||
+        pthread_create(&th_tx, NULL, pty_to_uart_thread, &ctx) != 0) {
+        fprintf(stderr, "Error: failed to create bridge threads\n");
+        ctx.running = 0;
+        if (ctx.symlink_path != NULL) {
+            unlink(ctx.symlink_path);
+        }
+        close(ctx.pty_fd);
+        close(ctx.uart_fd);
+        return 1;
+    }
+
+    int elapsed = 0;
+    while (ctx.running) {
+        sleep(1);
+        if (ctx.stats_interval_sec > 0) {
+            elapsed++;
+            if (elapsed >= ctx.stats_interval_sec) {
+                print_stats(&ctx);
+                elapsed = 0;
+            }
+        }
+    }
+
+    /* Interrupt threads blocked inside read() via SIGUSR1 (bounded wait for uninterruptible drivers) */
+    for (int i = 0; i < 20 && (!ctx.rx_done || !ctx.tx_done); i++) {
+        if (!ctx.rx_done) {
+            pthread_kill(th_rx, SIGUSR1);
+        }
+        if (!ctx.tx_done) {
+            pthread_kill(th_tx, SIGUSR1);
+        }
+        sleep_brief(50 * ZERO_READ_SLEEP_NS);
+    }
+
+    if (ctx.symlink_path != NULL) {
+        unlink(ctx.symlink_path);
+    }
+
+    if (ctx.rx_done) {
+        pthread_join(th_rx, NULL);
+    }
+    if (ctx.tx_done) {
+        pthread_join(th_tx, NULL);
+    }
+
+    close(ctx.uart_fd);
+    close(ctx.pty_fd);
+
+    print_stats(&ctx);
+    pthread_mutex_destroy(&ctx.stats_lock);
+    fprintf(stdout, "uart_pty_bridge stopped cleanly.\n");
+    fflush(stdout);
+    return 0;
+}

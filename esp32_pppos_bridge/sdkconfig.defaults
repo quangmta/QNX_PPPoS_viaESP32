@@ -1,0 +1,35 @@
+# ============================================================
+# ESP-IDF defaults for KR260 (QNX 8.0) <-> ESP32 PPPoS Bridge
+# ============================================================
+
+# Enable lwIP PPPoS (Client role; QNX 8.0 `ppp` acts as Server)
+CONFIG_LWIP_PPP_SUPPORT=y
+CONFIG_LWIP_PPP_NOTIFY_PHASE_SUPPORT=y
+# Disabled by default to avoid authentication overhead on direct UART link
+# (Enable if you configure PAP/CHAP on QNX ppp.conf)
+CONFIG_LWIP_PPP_PAP_SUPPORT=y
+CONFIG_LWIP_PPP_CHAP_SUPPORT=n
+# Keep IPv6 off on PPP link to speed up negotiation and save RAM
+CONFIG_LWIP_PPP_ENABLE_IPV6=n
+
+# Enable IP forwarding & NAPT port forwarding between Wi-Fi and PPPoS
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y
+CONFIG_LWIP_IPV4_NAPT_PORTMAP=y
+CONFIG_LWIP_L2_TO_L3_COPY=y
+
+# Increase lwIP buffers slightly for smoother SSH/SCP/HTTP bursts
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_LWIP_TCP_WND_DEFAULT=11520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=4096
+
+# Enable ESP-IDF SoftAP DHCP server
+CONFIG_LWIP_DHCPS=y
+
+# Raise default log level to INFO (change to DEBUG when debugging LCP/IPCP)
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+# Uncomment for detailed lwIP PPP state/frame logging:
+# CONFIG_LWIP_PPP_DEBUG_ON=y
+# CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y

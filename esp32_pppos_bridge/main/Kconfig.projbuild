@@ -1,0 +1,175 @@
+menu "QNX PPPoS Bridge Configuration"
+
+    menu "Wi-Fi Settings"
+        choice BRIDGE_WIFI_MODE
+            prompt "Wi-Fi Operating Mode"
+            default BRIDGE_WIFI_MODE_AP
+            help
+                Choose whether ESP32 creates its own Wi-Fi network (SoftAP)
+                or joins an existing Wi-Fi router alongside your PC (Station).
+
+            config BRIDGE_WIFI_MODE_AP
+                bool "SoftAP (ESP32 broadcasts Wi-Fi, no router needed)"
+            config BRIDGE_WIFI_MODE_STA
+                bool "Station (ESP32 connects to existing Wi-Fi router)"
+        endchoice
+
+        config BRIDGE_AP_SSID
+            string "SoftAP SSID"
+            default "KR260-QNX-PPP"
+            depends on BRIDGE_WIFI_MODE_AP
+
+        config BRIDGE_AP_PASSWORD
+            string "SoftAP Password (min 8 chars, empty for Open)"
+            default "qnxkr260"
+            depends on BRIDGE_WIFI_MODE_AP
+
+        config BRIDGE_AP_CHANNEL
+            int "SoftAP Wi-Fi Channel"
+            range 1 13
+            default 6
+            depends on BRIDGE_WIFI_MODE_AP
+
+        config BRIDGE_AP_MAX_CONN
+            int "SoftAP Max Connections"
+            range 1 10
+            default 4
+            depends on BRIDGE_WIFI_MODE_AP
+
+        config BRIDGE_STA_SSID
+            string "Wi-Fi Router SSID"
+            default "YOUR_WIFI_SSID"
+            depends on BRIDGE_WIFI_MODE_STA
+
+        config BRIDGE_STA_PASSWORD
+            string "Wi-Fi Router Password"
+            default "YOUR_WIFI_PASSWORD"
+            depends on BRIDGE_WIFI_MODE_STA
+
+        config BRIDGE_STA_MAX_RETRY
+            int "Station Reconnect Max Retry (0 = infinite)"
+            range 0 100
+            default 0
+            depends on BRIDGE_WIFI_MODE_STA
+    endmenu
+
+    menu "UART (PPPoS to KR260 PL UART)"
+        config BRIDGE_UART_PORT_NUM
+            int "UART Port Number (1 or 2)"
+            range 1 2
+            default 2
+            help
+                Do NOT use UART0 if it is used for ESP32 console/flashing.
+                For ESP32-C3 (which only has UART0/UART1), choose 1.
+
+        config BRIDGE_UART_TX_GPIO
+            int "UART TX GPIO (connect to KR260 PL UART RX)"
+            default 17
+
+        config BRIDGE_UART_RX_GPIO
+            int "UART RX GPIO (connect to KR260 PL UART TX)"
+            default 16
+
+        config BRIDGE_UART_BAUDRATE
+            int "UART Baudrate"
+            default 115200
+            help
+                Start with 115200 for bring-up, then raise to 460800/921600/2000000
+                once your PL UART IP core and cabling are verified stable.
+
+        config BRIDGE_UART_HW_FLOWCTRL
+            bool "Enable RTS/CTS Hardware Flow Control"
+            default n
+            help
+                Strongly recommended for baudrates >= 460800 to prevent RX FIFO overruns
+                during SSH/SCP TCP bursts.
+
+        config BRIDGE_UART_RTS_GPIO
+            int "UART RTS GPIO (connect to KR260 CTS)"
+            default 18
+            depends on BRIDGE_UART_HW_FLOWCTRL
+
+        config BRIDGE_UART_CTS_GPIO
+            int "UART CTS GPIO (connect to KR260 RTS)"
+            default 19
+            depends on BRIDGE_UART_HW_FLOWCTRL
+
+        config BRIDGE_UART_RX_BUF_SIZE
+            int "UART RX Ring Buffer Size (bytes)"
+            range 1024 32768
+            default 4096
+
+        config BRIDGE_UART_TX_BUF_SIZE
+            int "UART TX Ring Buffer Size (bytes)"
+            range 1024 32768
+            default 4096
+    endmenu
+
+    menu "PPPoS & Forwarding Settings"
+        config BRIDGE_PPP_LCP_ECHO_INTERVAL
+            int "LCP Echo Interval (seconds, 0 to disable)"
+            range 0 120
+            default 10
+
+        config BRIDGE_PPP_LCP_ECHO_FAILURE
+            int "LCP Echo Failure Count before reconnect"
+            range 1 10
+            default 3
+
+        config BRIDGE_PPP_RECONNECT_DELAY_MS
+            int "PPP Reconnect Delay (ms)"
+            range 200 30000
+            default 1500
+
+        choice BRIDGE_FWD_MODE
+            prompt "PC -> KR260 Forwarding Mode"
+            default BRIDGE_FWD_MODE_PORTMAP
+            help
+                NAPT Port Forwarding lets your PC connect directly to the ESP32 Wi-Fi IP
+                (e.g. ssh qnxuser@192.168.4.1) without adding any static routes.
+                Pure IP Routing requires adding a static route on the PC to the PPP subnet
+                (e.g. 192.168.10.0/24 via ESP32 Wi-Fi IP).
+
+            config BRIDGE_FWD_MODE_PORTMAP
+                bool "NAPT Port Forwarding (no static route needed on PC)"
+            config BRIDGE_FWD_MODE_IP_FORWARD
+                bool "Pure IP Routing (requires static route on PC)"
+        endchoice
+
+        config BRIDGE_FWD_SSH_EXT_PORT
+            int "External TCP Port -> KR260 SSH (port 22)"
+            range 1 65535
+            default 22
+            depends on BRIDGE_FWD_MODE_PORTMAP
+
+        config BRIDGE_FWD_HTTP_EXT_PORT
+            int "External TCP Port -> KR260 HTTP (port 80)"
+            range 1 65535
+            default 80
+            depends on BRIDGE_FWD_MODE_PORTMAP
+
+        config BRIDGE_FWD_HTTP_INT_PORT
+            int "KR260 Internal HTTP Server Port"
+            range 1 65535
+            default 80
+            depends on BRIDGE_FWD_MODE_PORTMAP
+
+        config BRIDGE_FWD_ENABLE_EXTRA_PORT
+            bool "Enable Extra TCP Port Forward (e.g., 8080 or 443)"
+            default n
+            depends on BRIDGE_FWD_MODE_PORTMAP
+
+        config BRIDGE_FWD_EXTRA_EXT_PORT
+            int "Extra External TCP Port"
+            range 1 65535
+            default 8080
+            depends on BRIDGE_FWD_MODE_PORTMAP && BRIDGE_FWD_ENABLE_EXTRA_PORT
+
+        config BRIDGE_FWD_EXTRA_INT_PORT
+            int "Extra KR260 Internal TCP Port"
+            range 1 65535
+            default 8080
+            depends on BRIDGE_FWD_MODE_PORTMAP && BRIDGE_FWD_ENABLE_EXTRA_PORT
+    endmenu
+
+endmenu
