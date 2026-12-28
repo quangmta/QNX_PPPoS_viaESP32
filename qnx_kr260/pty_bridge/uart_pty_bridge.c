@@ -36,6 +36,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __QNXNTO__
+#include <sys/pathmgr.h>
+#endif
+
 #define DEFAULT_SYMLINK_PATH "/dev/ppp_uart"
 #define IO_BUF_SIZE          1024
 #define ZERO_READ_SLEEP_NS   1000000L /* 1 ms backoff if custom read() returns 0 */
@@ -45,6 +49,7 @@ typedef struct {
     int pty_fd;
     const char *uart_path;
     const char *symlink_path;
+    bool using_procmgr_symlink;
     bool verbose_hex;
     int stats_interval_sec;
     volatile sig_atomic_t running;
@@ -269,6 +274,65 @@ static void print_stats(bridge_ctx_t *ctx)
     fflush(stdout);
 }
 
+static void remove_link(bridge_ctx_t *ctx)
+{
+    if (ctx->symlink_path == NULL || ctx->symlink_path[0] == '\0') {
+        return;
+    }
+#ifdef __QNXNTO__
+    if (ctx->using_procmgr_symlink) {
+        pathmgr_unlink(ctx->symlink_path);
+        ctx->using_procmgr_symlink = false;
+        return;
+    }
+#endif
+    unlink(ctx->symlink_path);
+}
+
+static int create_link(bridge_ctx_t *ctx, const char *slave_path)
+{
+    if (ctx->symlink_path == NULL || ctx->symlink_path[0] == '\0') {
+        return 0;
+    }
+
+#ifdef __QNXNTO__
+    /* Remove any stale procmgr symlink first (lstat() would follow it to /dev/ttypX) */
+    pathmgr_unlink(ctx->symlink_path);
+#endif
+
+    struct stat st;
+    if (lstat(ctx->symlink_path, &st) == 0) {
+        if (!S_ISLNK(st.st_mode)) {
+            fprintf(stderr, "Error: '%s' exists and is not a symlink.\n",
+                    ctx->symlink_path);
+            return -1;
+        }
+        unlink(ctx->symlink_path);
+    }
+
+    if (symlink(slave_path, ctx->symlink_path) == 0) {
+        ctx->using_procmgr_symlink = false;
+        return 0;
+    }
+
+#ifdef __QNXNTO__
+    if (errno == ENOSYS) {
+        /* /dev on QNX is a procmgr namespace (not a filesystem); use procmgr symlink */
+        if (pathmgr_symlink(slave_path, ctx->symlink_path) == 0) {
+            ctx->using_procmgr_symlink = true;
+            return 0;
+        }
+        fprintf(stderr, "Error: pathmgr_symlink(%s -> %s) failed: %s\n",
+                ctx->symlink_path, slave_path, strerror(errno));
+        return -1;
+    }
+#endif
+
+    fprintf(stderr, "Error: symlink(%s -> %s) failed: %s\n",
+            ctx->symlink_path, slave_path, strerror(errno));
+    return -1;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
@@ -361,32 +425,18 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* Replace stale symlink if present */
-    if (ctx.symlink_path != NULL && ctx.symlink_path[0] != '\0') {
-        struct stat st;
-        if (lstat(ctx.symlink_path, &st) == 0) {
-            if (!S_ISLNK(st.st_mode)) {
-                fprintf(stderr, "Error: '%s' exists and is not a symlink.\n",
-                        ctx.symlink_path);
-                close(ctx.pty_fd);
-                close(ctx.uart_fd);
-                return 1;
-            }
-            unlink(ctx.symlink_path);
-        }
-        if (symlink(slave_path, ctx.symlink_path) != 0) {
-            fprintf(stderr, "Error: symlink(%s -> %s) failed: %s\n",
-                    ctx.symlink_path, slave_path, strerror(errno));
-            close(ctx.pty_fd);
-            close(ctx.uart_fd);
-            return 1;
-        }
+    /* Replace stale symlink if present (falls back to pathmgr_symlink on QNX /dev) */
+    if (create_link(&ctx, slave_path) != 0) {
+        close(ctx.pty_fd);
+        close(ctx.uart_fd);
+        return 1;
     }
 
     fprintf(stdout, "uart_pty_bridge ready:\n");
     fprintf(stdout, "  PL UART   : %s\n", ctx.uart_path);
     fprintf(stdout, "  PTY slave : %s\n", slave_path);
-    fprintf(stdout, "  Symlink   : %s\n", ctx.symlink_path);
+    fprintf(stdout, "  Symlink   : %s%s\n", ctx.symlink_path,
+            ctx.using_procmgr_symlink ? " (procmgr symlink)" : "");
     fflush(stdout);
 
     g_ctx = &ctx;
@@ -428,9 +478,7 @@ int main(int argc, char *argv[])
                 pthread_join(th_rx, NULL);
             }
         }
-        if (ctx.symlink_path != NULL) {
-            unlink(ctx.symlink_path);
-        }
+        remove_link(&ctx);
         close(ctx.pty_fd);
         close(ctx.uart_fd);
         if (!rx_started || ctx.rx_done) {
@@ -462,9 +510,7 @@ int main(int argc, char *argv[])
         sleep_brief(50 * ZERO_READ_SLEEP_NS);
     }
 
-    if (ctx.symlink_path != NULL) {
-        unlink(ctx.symlink_path);
-    }
+    remove_link(&ctx);
 
     if (ctx.rx_done) {
         pthread_join(th_rx, NULL);

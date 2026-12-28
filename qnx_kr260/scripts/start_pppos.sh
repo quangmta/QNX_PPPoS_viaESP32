@@ -2,7 +2,7 @@
 # Start uart_pty_bridge + QNX 8.0 `ppp` (server mode) for ESP32 PPPoS link.
 #
 # Usage:
-#   ./start_pppos.sh /dev/pl_uart0 [-v]
+#   ./start_pppos.sh [/dev/fifo_uart] [-v]
 #
 # Environment overrides:
 #   SYMLINK_PATH=/dev/ppp_uart
@@ -11,14 +11,17 @@
 
 set -eu
 
-if [ $# -lt 1 ]; then
-    echo "Usage: $0 <pl_uart_device> [-v]"
-    exit 1
+if [ $# -ge 1 ]; then
+    UART_DEV="$1"
+    shift || true
+else
+    UART_DEV="/dev/fifo_uart"
 fi
 
-UART_DEV="$1"
-shift || true
-EXTRA_ARGS="$*"
+EXTRA_ARGS=""
+if [ $# -gt 0 ]; then
+    EXTRA_ARGS="$*"
+fi
 
 SYMLINK_PATH="${SYMLINK_PATH:-/dev/ppp_uart}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -30,6 +33,7 @@ if [ -z "${BRIDGE_BIN:-}" ]; then
     fi
 fi
 PPP_PROFILE="${PPP_PROFILE:-esp32}"
+PPP_CONF="${PPP_CONF:-ppp/ppp.conf}"
 BRIDGE_LOG="${BRIDGE_LOG:-/tmp/uart_pty_bridge.log}"
 BRIDGE_PID_FILE="${BRIDGE_PID_FILE:-/tmp/uart_pty_bridge.pid}"
 PPP_CTRL_SOCK="${PPP_CTRL_SOCK:-/var/run/ppp-esp32}"
@@ -66,9 +70,9 @@ if [ ! -e /dev/tun ]; then
     exit 1
 fi
 
-if [ ! -f /etc/ppp/ppp.conf ]; then
-    echo "[ERROR] /etc/ppp/ppp.conf missing."
-    echo "        Copy qnx_kr260/ppp/ppp.conf to /etc/ppp/ppp.conf and chmod 600."
+if [ ! -f "$PPP_CONF" ]; then
+    echo "[ERROR] $PPP_CONF missing."
+    echo "        Copy qnx_kr260/ppp/ppp.conf to $PPP_CONF and chmod 600 (or set PPP_CONF=...)."
     exit 1
 fi
 
@@ -90,9 +94,9 @@ if [ -S "$PPP_CTRL_SOCK" ]; then
 fi
 
 # Warn if overwriting an existing default route (e.g. active Ethernet SSH session)
-if grep -Eq '^[[:space:]]*add![[:space:]]+default[[:space:]]+HISADDR' /etc/ppp/ppp.conf 2>/dev/null; then
+if grep -Eq '^[[:space:]]*add![[:space:]]+default[[:space:]]+HISADDR' "$PPP_CONF" 2>/dev/null; then
     if command -v netstat >/dev/null 2>&1 && netstat -rn 2>/dev/null | grep -Eq '^(default|0\.0\.0\.0)[[:space:]]'; then
-        echo "[WARN] Existing default route detected and /etc/ppp/ppp.conf has 'add! default HISADDR' enabled!"
+        echo "[WARN] Existing default route detected and $PPP_CONF has 'add! default HISADDR' enabled!"
         echo "       This may override your Ethernet default gateway and drop an active SSH session."
         echo "       Consider commenting 'add! default HISADDR' and adding a specific subnet route instead."
     fi
@@ -107,9 +111,9 @@ echo "[1/3] Starting uart_pty_bridge: $UART_DEV <-> $SYMLINK_PATH ..."
 BRIDGE_PID=$!
 echo "$BRIDGE_PID" > "$BRIDGE_PID_FILE"
 
-# Wait up to 3 seconds for symlink creation
+# Wait up to 3 seconds for symlink creation (-e handles QNX procmgr symlinks too)
 i=0
-while [ ! -L "$SYMLINK_PATH" ] && [ "$i" -lt 30 ]; do
+while [ ! -e "$SYMLINK_PATH" ] && [ "$i" -lt 30 ]; do
     if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
         echo "[ERROR] uart_pty_bridge exited early. Log:"
         cat "$BRIDGE_LOG"
@@ -119,7 +123,7 @@ while [ ! -L "$SYMLINK_PATH" ] && [ "$i" -lt 30 ]; do
     i=$((i + 1))
 done
 
-if [ ! -L "$SYMLINK_PATH" ]; then
+if [ ! -e "$SYMLINK_PATH" ]; then
     echo "[ERROR] PTY symlink $SYMLINK_PATH did not appear. Log:"
     cat "$BRIDGE_LOG"
     exit 1
