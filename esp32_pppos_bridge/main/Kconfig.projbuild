@@ -53,7 +53,52 @@ menu "QNX PPPoS Bridge Configuration"
             depends on BRIDGE_WIFI_MODE_STA
     endmenu
 
+    choice BRIDGE_TRANSPORT
+        prompt "Transport between ESP32 and KR260"
+        default BRIDGE_SPI if IDF_TARGET_ESP32
+        default BRIDGE_UART
+        config BRIDGE_SPI
+            bool "SPI master to FPGA slave"
+            depends on IDF_TARGET_ESP32
+        config BRIDGE_UART
+            bool "Legacy UART"
+    endchoice
+
+    menu "SPI master (SPI3, mode 0, full duplex)"
+        depends on BRIDGE_SPI
+        config BRIDGE_SPI_MHZ
+            int "SCLK frequency (MHz)"
+            range 1 40
+            default 10
+            help
+                Start at 10 MHz with a 100 MHz or faster PL clock.
+                Verify timing before raising SCLK.
+        config BRIDGE_SPI_SCLK
+            int "SCLK GPIO"
+            default 18
+        config BRIDGE_SPI_MOSI
+            int "MOSI GPIO"
+            default 23
+        config BRIDGE_SPI_MISO
+            int "MISO GPIO"
+            default 19
+        config BRIDGE_SPI_CS
+            int "CS_N GPIO"
+            default 5
+        config BRIDGE_SPI_DATA_READY
+            int "FPGA DATA_READY GPIO (active high)"
+            default 21
+        config BRIDGE_SPI_RX_READY
+            int "FPGA RX_READY GPIO (active high)"
+            default 22
+        config BRIDGE_SPI_TX_BUF_SIZE
+            int "PPP TX stream size (bytes)"
+            range 4096 32768
+            default 16384
+    endmenu
+
     menu "UART (PPPoS to KR260 PL UART)"
+        depends on BRIDGE_UART
         config BRIDGE_UART_PORT_NUM
             int "UART Port Number (1 or 2)"
             range 1 2

@@ -1,25 +1,18 @@
 # QNX_PPPoS_viaESP32
 
-Giao tiếp mạng không dây giữa **AMD Kria KR260 (chạy QNX 8.0)** và **PC/Laptop** thông qua **ESP32** làm cầu nối **Wi-Fi ↔ PPPoS (UART)** — hỗ trợ đầy đủ **SSH (`qnxuser`)**, **SCP** và **HTTP/Web Server**.
-
-Dự án triển khai **Phương án 1 (UART + PPPoS chuẩn)**, thiết kế tối ưu cho **IP core UART tự build trên FPGA PL** với driver QNX chỉ hỗ trợ `read()` / `write()` POSIX (dùng cầu nối **PTY 2 luồng** `uart_pty_bridge`).
-
----
+Dự án kết nối PC với KR260 chạy QNX 8.0 qua Wi-Fi của ESP32. **SPI là giao tiếp mặc định cho ESP32**. Có thể chọn lại UART trong menuconfig để chạy với IP cũ.
 
 ## Kiến trúc hệ thống
 
 ```text
-+---------------+      Wi-Fi (AP/STA)     +--------------------+     UART (PPPoS)      +------------------------------+
-|  PC / Laptop  | <=====================> |       ESP32        | <===================> |       KR260 (QNX 8.0)        |
-| ssh / scp /   |   AP : 192.168.4.x      | Wi-Fi AP (hoặc STA)|  8N1, 115200..3Mbps   | PL UART IP (/dev/pl_uart0)   |
-| web browser   |   STA: LAN của router   | lwIP PPPoS CLIENT  |  (khuyên dùng RTS/CTS)|   ↕ read()/write() (2 thread)|
-+---------------+                         | NAPT + Port Forward|                       | uart_pty_bridge (/dev/ppp_uart)|
-                                          | (22->22, 80->80)   |                       |   ↕                          |
-                                          +--------------------+                       | `ppp` SERVER <-> /dev/tun    |
-                                            IP PPP: 192.168.10.2                       | io-sock + sshd + web server  |
-                                                                                       +------------------------------+
-                                                                                         IP PPP: 192.168.10.1
+PC ── Wi-Fi ── ESP32 (lwIP PPP client, NAT, SPI master)
+                     ⇅ SPI mode 0 + DATA_READY + RX_READY
+               FPGA PL (SPI slave, hai FIFO 16 KiB)
+                     ⇅ AXI4-Lite
+               KR260 QNX (uart_pty_bridge → PTY → ppp → tun)
 ```
+
+Xem [hướng dẫn SPI trên KR260](docs/SPI_KR260.md) để tích hợp RTL, đấu dây, chọn địa chỉ AXI, chạy QNX và kiểm thử. IP UART cũ không xử lý giao dịch SPI.
 
 **Vì sao QNX `ppp` làm Server và ESP32 làm Client?**
 - `lwIP` PPPoS trong ESP-IDF mặc định hỗ trợ chế độ **Client** ổn định nhất (Server phải patch Kconfig).
@@ -32,19 +25,22 @@ Dự án triển khai **Phương án 1 (UART + PPPoS chuẩn)**, thiết kế t�
 
 ```text
 .
-├── esp32_pppos_bridge/            # Firmware ESP-IDF (v5.x)
+├── fpga/spi_ppp_slave.v           # SPI slave + FIFO + AXI4-Lite
+├── shared/spi_frame.h             # Header và CRC dùng chung
+├── tests/test_spi.c               # Test codec và giao diện MMIO
+├── esp32_pppos_bridge/            # Firmware ESP-IDF (đã build với 6.1.1)
 │   ├── CMakeLists.txt
 │   ├── sdkconfig.defaults         # Bật PPPoS, IP_FORWARD, IPV4_NAPT, PORTMAP
 │   └── main/
-│       ├── Kconfig.projbuild      # Cấu hình Wi-Fi AP/STA, UART, baud, RTS/CTS, ports
+│       ├── Kconfig.projbuild      # Cấu hình Wi-Fi AP/STA, SPI hoặc UART, ports
 │       ├── wifi_manager.{h,c}     # SoftAP hoặc Station (tắt PS sleep để giảm độ trễ SSH)
-│       ├── pppos_bridge.{h,c}     # lwIP PPPoS client + UART RX/TX + auto-reconnect
+│       ├── pppos_bridge.{h,c}     # lwIP PPPoS client + SPI/UART + auto-reconnect
 │       ├── nat_portmap.{h,c}      # NAPT + ip_portmap_add (TCP 22, 80, optional extra)
 │       └── main.c                 # Khởi tạo & in log trạng thái
 ├── qnx_kr260/
 │   ├── pty_bridge/
 │   │   ├── Makefile               # Build bằng QNX `qcc` (aarch64le) hoặc Linux `gcc`
-│   │   └── uart_pty_bridge.c      # Bridge 2 pthread thuần read()/write() ↔ PTY slave
+│   │   └── uart_pty_bridge.c      # Bridge hai chiều giữa PL và PTY
 │   ├── ppp/
 │   │   ├── ppp.conf               # Cấu hình QNX `ppp` Server (qua /dev/ppp_uart)
 │   │   └── ppp_direct_uart.conf   # Biến thể nếu driver PL UART có sẵn io-char/termios
@@ -61,18 +57,20 @@ Dự án triển khai **Phương án 1 (UART + PPPoS chuẩn)**, thiết kế t�
 
 ## 1. Đấu dây phần cứng
 
-Xem chi tiết tại [docs/WIRING_KR260_ESP32.md](docs/WIRING_KR260_ESP32.md). Tóm tắt:
+**SPI mặc định** dùng GPIO18 SCLK, GPIO23 MOSI, GPIO19 MISO, GPIO5 CS_N, GPIO21 DATA_READY, GPIO22 RX_READY và GND. Xem [bảng chân, clock và reset](docs/SPI_KR260.md) trước khi nối. Không dùng dây RTS/CTS cũ chung với SPI.
+
+**UART dự phòng**. Xem chi tiết tại [docs/WIRING_KR260_ESP32.md](docs/WIRING_KR260_ESP32.md). Tóm tắt:
 - **Bắt buộc chung GND** và dùng đúng **mức logic 3.3V** (PMOD/HDIO bank 3.3V trên KR260).
 - Mặc định trên ESP32: `TX = GPIO17` → KR260 RX, `RX = GPIO16` ← KR260 TX *(lưu ý: **ESP32-WROVER** có PSRAM dùng sẵn GPIO16/17, phải đổi chân trong `menuconfig`)*.
 - Khuyến nghị nối thêm **RTS/CTS** (`GPIO18`/`GPIO19`) khi chạy baudrate ≥ `460800`.
 
 ---
 
-## 2. Build & nạp firmware ESP32 (ESP-IDF v5.x)
+## 2. Build & nạp firmware ESP32 (ESP-IDF)
 
 ```bash
 cd esp32_pppos_bridge
-idf.py set-target esp32        # hoặc esp32s3 / esp32c3 (C3 đổi UART port sang 1)
+idf.py set-target esp32        # chỉ cần khi thiết lập target lần đầu
 idf.py menuconfig              # -> "QNX PPPoS Bridge Configuration"
 idf.py build flash monitor
 ```
@@ -81,6 +79,7 @@ Các tùy chọn quan trọng trong `menuconfig`:
 - **Wi-Fi Mode**:
   - `SoftAP` (mặc định): SSID `KR260-QNX-PPP`, pass `qnxkr260`, IP ESP32 là `192.168.4.1`.
   - `Station`: nhập SSID/pass router để PC vừa có Internet vừa SSH được KR260.
+- **SPI** dùng SPI3, DMA, mode 0 ở 10 MHz mặc định. Chọn **Transport between ESP32 and KR260** để đổi giao tiếp.
 - **UART**: Port (`2` hoặc `1`), chân TX/RX, baudrate (bắt đầu bằng `115200`), bật RTS/CTS nếu có nối dây.
 - **Forwarding Mode**:
   - `NAPT Port Forwarding` (mặc định): forward TCP `22 → 22` (SSH/SCP) và `80 → 80` (HTTP) từ IP Wi-Fi của ESP32 sang `192.168.10.1` — **PC không cần thêm static route**.
@@ -122,7 +121,13 @@ chmod +x /opt/pppos/*.sh /opt/pppos/uart_pty_bridge
 
 ### 3.3. Khởi động PPPoS
 
-Thay `/dev/pl_uart0` bằng tên device node driver PL UART của bạn:
+**SPI**. Trước khi build, sửa `PL_SPI_AXI_BASE` trong [pl_spi.h](qnx_kr260/pty_bridge/pl_spi.h) theo địa chỉ vật lý của `spi_ppp_slave` trong Vivado Address Editor. `0xA0000000ULL` là giá trị mẫu. Mỗi lần đổi địa chỉ, chạy lại `make` trong `qnx_kr260/pty_bridge` và chép binary mới lên KR260. Nạp bitstream tương ứng trước khi chạy.
+
+```sh
+/opt/pppos/start_pppos.sh --spi
+```
+
+**UART dự phòng**. Thay `/dev/pl_uart0` bằng tên thiết bị UART của bạn.
 
 ```sh
 /opt/pppos/start_pppos.sh /dev/pl_uart0
@@ -170,7 +175,11 @@ scp qnxuser@192.168.4.1:/tmp/output.log ./
 
 ---
 
-## 5. Nâng tốc độ sau khi đã chạy ổn ở `115200`
+## 5. Tăng tốc độ
+
+Với SPI, giữ tỷ lệ clock PL tối thiểu 10 lần SCLK và kiểm tra timing theo [hướng dẫn SPI](docs/SPI_KR260.md). Tốc độ SPI chưa được đo trên board.
+
+### UART sau khi đã chạy ổn ở `115200`
 
 1. Chỉnh baudrate của IP core PL UART (và đảm bảo FIFO RX sâu ≥ 1024 byte, tốt nhất bật RTS/CTS).
 2. Cập nhật `CONFIG_BRIDGE_UART_BAUDRATE` (và `CONFIG_BRIDGE_UART_HW_FLOWCTRL` nếu có dây RTS/CTS) trong `menuconfig` của ESP32 → build & nạp lại.

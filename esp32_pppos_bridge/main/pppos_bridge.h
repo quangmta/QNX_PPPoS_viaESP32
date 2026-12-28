@@ -16,6 +16,8 @@ typedef struct {
     uint32_t netmask_nbo;
     uint32_t rx_bytes;
     uint32_t tx_bytes;
+    uint32_t errors;
+    uint32_t dropped_bytes;
 } pppos_status_t;
 
 /**

@@ -90,11 +90,17 @@ static void status_monitor_task(void *arg)
         prev_rx = st.rx_bytes;
         prev_tx = st.tx_bytes;
 
-        ESP_LOGI(TAG, "Status: Wi-Fi=%s PPP=%s | UART RX=%lu B (+%lu B/10s) TX=%lu B (+%lu B/10s)",
+        ESP_LOGI(TAG, "Status: Wi-Fi=%s PPP=%s | %s RX=%lu B (+%lu B/10s) TX=%lu B (+%lu B/10s) err=%lu drop=%lu B",
                  s_wifi_ready ? "UP" : "DOWN",
                  st.connected ? "UP" : "DOWN",
+#if CONFIG_BRIDGE_SPI
+                 "SPI",
+#else
+                 "UART",
+#endif
                  (unsigned long)st.rx_bytes, (unsigned long)rx_delta,
-                 (unsigned long)st.tx_bytes, (unsigned long)tx_delta);
+                 (unsigned long)st.tx_bytes, (unsigned long)tx_delta,
+                 (unsigned long)st.errors, (unsigned long)st.dropped_bytes);
     }
 }
 

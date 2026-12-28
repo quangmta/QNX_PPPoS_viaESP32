@@ -15,7 +15,7 @@ CC       ?= gcc
 CFLAGS   ?= -O2 -Wall -Wextra -Werror -pthread
 LDFLAGS  ?= -pthread
 
-SRC      := uart_pty_bridge.c
+SRC      := uart_pty_bridge.c pl_spi.h ../../shared/spi_frame.h
 TARGET   := uart_pty_bridge
 LINUX_TARGET := uart_pty_bridge.linux
 

@@ -1,7 +1,15 @@
 #include "pppos_bridge.h"
 
 #include <string.h>
+#include "sdkconfig.h"
+#if CONFIG_BRIDGE_SPI
+#include "driver/spi_master.h"
+#include "driver/gpio.h"
+#include "esp_attr.h"
+#include "spi_frame.h"
+#else
 #include "driver/uart.h"
+#endif
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -15,7 +23,6 @@
 #include "netif/ppp/ppp.h"
 #include "netif/ppp/pppapi.h"
 #include "netif/ppp/pppos.h"
-#include "sdkconfig.h"
 
 static const char *TAG = "pppos_bridge";
 
@@ -30,7 +37,14 @@ static const char *TAG = "pppos_bridge";
 static ppp_pcb *s_ppp = NULL;
 static struct netif s_ppp_netif;
 static EventGroupHandle_t s_evt_group = NULL;
+#if CONFIG_BRIDGE_SPI
+static TaskHandle_t s_spi_task;
+static spi_device_handle_t s_spi;
+static DMA_ATTR uint8_t s_tx_slot[SLOT_BYTES];
+static DMA_ATTR uint8_t s_rx_slot[SLOT_BYTES];
+#else
 static QueueHandle_t s_uart_evt_queue = NULL;
+#endif
 static StreamBufferHandle_t s_tx_stream = NULL;
 static pppos_link_cb_t s_link_cb = NULL;
 
@@ -41,7 +55,7 @@ static volatile uint32_t s_peer_ip_nbo = 0;
 static volatile uint32_t s_netmask_nbo = 0;
 static volatile uint32_t s_rx_bytes = 0;
 static volatile uint32_t s_tx_bytes = 0;
-static volatile uint32_t s_rx_overflows = 0;
+static volatile uint32_t s_bus_errors = 0;
 static volatile uint32_t s_rx_drop_bytes = 0;
 static volatile uint32_t s_tx_drop_bytes = 0;
 
@@ -62,7 +76,12 @@ static u32_t pppos_output_cb(ppp_pcb *pcb, u8_t *data, u32_t len, void *ctx)
         return 0;
     }
 
-    size_t sent = xStreamBufferSend(s_tx_stream, data, (size_t)len, 0);
+    /* One producer. Never enqueue a partial lwIP output chunk. */
+    size_t sent = xStreamBufferSpacesAvailable(s_tx_stream) >= len
+                ? xStreamBufferSend(s_tx_stream, data, (size_t)len, 0) : 0;
+#if CONFIG_BRIDGE_SPI
+    if (sent && s_spi_task) xTaskNotifyGive(s_spi_task);
+#endif
     if (sent < (size_t)len) {
         s_tx_drop_bytes += (uint32_t)((size_t)len - sent);
     }
@@ -131,6 +150,7 @@ static void ppp_status_cb(ppp_pcb *pcb, int err_code, void *ctx)
     }
 }
 
+#if !CONFIG_BRIDGE_SPI
 static void ppp_uart_tx_task(void *arg)
 {
     (void)arg;
@@ -225,16 +245,16 @@ static void ppp_uart_rx_task(void *arg)
             break;
         }
         case UART_FIFO_OVF:
-            s_rx_overflows++;
+            s_bus_errors++;
             ESP_LOGW(TAG, "UART hardware FIFO overflow (count=%lu), flushing RX",
-                     (unsigned long)s_rx_overflows);
+                     (unsigned long)s_bus_errors);
             uart_flush_input(uart_num);
             xQueueReset(s_uart_evt_queue);
             break;
         case UART_BUFFER_FULL:
-            s_rx_overflows++;
+            s_bus_errors++;
             ESP_LOGW(TAG, "UART RX ring buffer full (count=%lu), flushing RX",
-                     (unsigned long)s_rx_overflows);
+                     (unsigned long)s_bus_errors);
             uart_flush_input(uart_num);
             xQueueReset(s_uart_evt_queue);
             break;
@@ -249,6 +269,8 @@ static void ppp_uart_rx_task(void *arg)
         }
     }
 }
+
+#endif
 
 static void ppp_ctrl_task(void *arg)
 {
@@ -298,6 +320,7 @@ static void ppp_ctrl_task(void *arg)
     }
 }
 
+#if !CONFIG_BRIDGE_SPI
 static esp_err_t init_uart(void)
 {
     const uart_port_t uart_num = (uart_port_t)CONFIG_BRIDGE_UART_PORT_NUM;
@@ -349,6 +372,99 @@ static esp_err_t init_uart(void)
     return ESP_OK;
 }
 
+#else
+static void spi_wakeup(void *arg)
+{
+    (void)arg;
+    BaseType_t wake = pdFALSE;
+    if (s_spi_task) vTaskNotifyGiveFromISR(s_spi_task, &wake);
+    if (wake) portYIELD_FROM_ISR();
+}
+
+static esp_err_t init_spi(void)
+{
+    const int pins[] = { CONFIG_BRIDGE_SPI_SCLK, CONFIG_BRIDGE_SPI_CS,
+        CONFIG_BRIDGE_SPI_MOSI, CONFIG_BRIDGE_SPI_MISO,
+        CONFIG_BRIDGE_SPI_DATA_READY, CONFIG_BRIDGE_SPI_RX_READY };
+    uint64_t mask = 0;
+    for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
+        if (!GPIO_IS_VALID_GPIO(pins[i]) || (i < 3 && !GPIO_IS_VALID_OUTPUT_GPIO(pins[i]))
+            || (mask & (1ULL << pins[i]))) return ESP_ERR_INVALID_ARG;
+        mask |= 1ULL << pins[i];
+    }
+    spi_bus_config_t bus = {
+        .mosi_io_num = CONFIG_BRIDGE_SPI_MOSI, .miso_io_num = CONFIG_BRIDGE_SPI_MISO,
+        .sclk_io_num = CONFIG_BRIDGE_SPI_SCLK, .quadwp_io_num = -1, .quadhd_io_num = -1,
+        .max_transfer_sz = SLOT_BYTES,
+    };
+    spi_device_interface_config_t dev = {
+        .mode = 0, .clock_speed_hz = CONFIG_BRIDGE_SPI_MHZ * 1000000,
+        .spics_io_num = CONFIG_BRIDGE_SPI_CS, .queue_size = 1,
+        .cs_ena_posttrans = 2,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO));
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST, &dev, &s_spi));
+    gpio_config_t ready = {
+        .pin_bit_mask = (1ULL << CONFIG_BRIDGE_SPI_DATA_READY) |
+                        (1ULL << CONFIG_BRIDGE_SPI_RX_READY),
+        .mode = GPIO_MODE_INPUT, .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_POSEDGE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&ready));
+    esp_err_t err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+    ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_BRIDGE_SPI_DATA_READY, spi_wakeup, NULL));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_BRIDGE_SPI_RX_READY, spi_wakeup, NULL));
+    ESP_LOGI(TAG, "SPI3 master mode 0, %d MHz, %d B, SCLK=%d MOSI=%d MISO=%d CS=%d DATA_READY=%d RX_READY=%d",
+             CONFIG_BRIDGE_SPI_MHZ, SLOT_BYTES, CONFIG_BRIDGE_SPI_SCLK, CONFIG_BRIDGE_SPI_MOSI,
+             CONFIG_BRIDGE_SPI_MISO, CONFIG_BRIDGE_SPI_CS, CONFIG_BRIDGE_SPI_DATA_READY,
+             CONFIG_BRIDGE_SPI_RX_READY);
+    return ESP_OK;
+}
+
+static void ppp_spi_task(void *arg)
+{
+    (void)arg;
+    spi_transaction_t tr = {
+        .length = SLOT_BYTES * 8, .tx_buffer = s_tx_slot, .rx_buffer = s_rx_slot,
+    };
+    for (;;) {
+        bool can_send = gpio_get_level(CONFIG_BRIDGE_SPI_RX_READY) &&
+                        xStreamBufferBytesAvailable(s_tx_stream);
+        bool can_read = gpio_get_level(CONFIG_BRIDGE_SPI_DATA_READY);
+        if (!s_ppp_started || (!can_send && !can_read)) {
+            /* Interrupts reduce latency. Periodic level checks recover a missed edge. */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20) + 1);
+            continue;
+        }
+        /* Still clock MISO when the FPGA RX FIFO is full. */
+        size_t n = can_send ? xStreamBufferReceive(s_tx_stream,
+                       s_tx_slot + SLOT_HEADER, SLOT_MAX, 0) : 0;
+        slot_seal(s_tx_slot, n);
+        esp_err_t err = spi_device_transmit(s_spi, &tr);
+        if (err != ESP_OK) {
+            s_bus_errors++;
+            s_tx_drop_bytes += n;
+            ESP_LOGE(TAG, "SPI transfer failed: %s", esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(100) + 1);
+            continue;
+        }
+        s_tx_bytes += n;
+        int len = slot_decode(s_rx_slot);
+        if (len < 0 || (can_read && !len)) {
+            if ((++s_bus_errors & 63) == 1)
+                ESP_LOGW(TAG, "Invalid SPI slot or stale DATA_READY; check MISO and SCLK");
+            vTaskDelay(1);
+        } else if (len > 0) {
+            if (pppos_input_tcpip(s_ppp, s_rx_slot + SLOT_HEADER, len) == ERR_OK)
+                s_rx_bytes += len;
+            else
+                s_rx_drop_bytes += len;
+        }
+    }
+}
+#endif
+
 esp_err_t pppos_bridge_start(pppos_link_cb_t cb)
 {
     s_link_cb = cb;
@@ -358,12 +474,20 @@ esp_err_t pppos_bridge_start(pppos_link_cb_t cb)
         return ESP_ERR_NO_MEM;
     }
 
+#if CONFIG_BRIDGE_SPI
+    s_tx_stream = xStreamBufferCreate(CONFIG_BRIDGE_SPI_TX_BUF_SIZE, 1);
+#else
     s_tx_stream = xStreamBufferCreate(CONFIG_BRIDGE_UART_TX_BUF_SIZE, 1);
+#endif
     if (s_tx_stream == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
+#if CONFIG_BRIDGE_SPI
+    ESP_ERROR_CHECK(init_spi());
+#else
     ESP_ERROR_CHECK(init_uart());
+#endif
 
     s_ppp = pppapi_pppos_create(&s_ppp_netif, pppos_output_cb, ppp_status_cb, NULL);
     if (s_ppp == NULL) {
@@ -388,10 +512,14 @@ esp_err_t pppos_bridge_start(pppos_link_cb_t cb)
      * (192.168.10.1) is routed directly over s_ppp_netif.
      */
 
-    /* Create TX and control tasks before RX task; RX also gates on s_ppp_started */
+#if CONFIG_BRIDGE_SPI
+    if (xTaskCreate(ppp_spi_task, "ppp_spi", 4096, NULL, 12, &s_spi_task) != pdPASS ||
+        xTaskCreate(ppp_ctrl_task, "ppp_ctrl", 4096, NULL, 11, NULL) != pdPASS) {
+#else
     if (xTaskCreate(ppp_uart_tx_task, "ppp_uart_tx", 4096, NULL, 12, NULL) != pdPASS ||
         xTaskCreate(ppp_ctrl_task, "ppp_ctrl", 4096, NULL, 11, NULL) != pdPASS ||
         xTaskCreate(ppp_uart_rx_task, "ppp_uart_rx", 4096, NULL, 12, NULL) != pdPASS) {
+#endif
         ESP_LOGE(TAG, "Failed to create PPPoS FreeRTOS tasks");
         return ESP_ERR_NO_MEM;
     }
@@ -410,6 +538,8 @@ void pppos_bridge_get_status(pppos_status_t *out)
     out->netmask_nbo = s_netmask_nbo;
     out->rx_bytes = s_rx_bytes;
     out->tx_bytes = s_tx_bytes;
+    out->errors = s_bus_errors;
+    out->dropped_bytes = s_rx_drop_bytes + s_tx_drop_bytes;
 }
 
 struct netif *pppos_bridge_get_netif(void)

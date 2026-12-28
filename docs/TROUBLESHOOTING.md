@@ -1,5 +1,7 @@
 # Hướng dẫn gỡ lỗi (Troubleshooting)
 
+**Nếu dùng SPI**, bắt đầu từ [kiểm tra giao tiếp SPI với KR260](SPI_KR260.md#4-kiểm-tra-và-xử-lý-lỗi). Kiểm tra DATA_READY, RX_READY và các bộ đếm SPI, sau đó kiểm tra PPP. Các bước liên quan UART, baudrate và RTS/CTS dưới đây chỉ áp dụng cho chế độ Legacy UART.
+
 ## 1. PPP không lên được (`tun0` không có IP `192.168.10.1`)
 
 1. **Kiểm tra byte có qua lại UART không**:

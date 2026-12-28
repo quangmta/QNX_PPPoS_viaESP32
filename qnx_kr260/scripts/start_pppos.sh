@@ -2,7 +2,8 @@
 # Start uart_pty_bridge + QNX 8.0 `ppp` (server mode) for ESP32 PPPoS link.
 #
 # Usage:
-#   ./start_pppos.sh [/dev/fifo_uart] [-v]
+#   ./start_pppos.sh --spi [-v]
+#   ./start_pppos.sh [/dev/fifo_uart] [-v]  (legacy UART)
 #
 # Environment overrides:
 #   SYMLINK_PATH=/dev/ppp_uart
@@ -11,16 +12,19 @@
 
 set -eu
 
-if [ $# -ge 1 ]; then
-    UART_DEV="$1"
-    shift || true
-else
-    UART_DEV="/dev/fifo_uart"
+BUS_OPT=-u
+ENDPOINT=/dev/fifo_uart
+if [ "${1:-}" = "--spi" ]; then
+    BUS_OPT=-a
+    ENDPOINT=SPI
+    shift
+elif [ "$#" -gt 0 ] && [ "$1" != "-v" ]; then
+    ENDPOINT="$1"
+    shift
 fi
-
-EXTRA_ARGS=""
-if [ $# -gt 0 ]; then
-    EXTRA_ARGS="$*"
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "-v" ]; }; then
+    echo "Usage: $0 [--spi | /dev/fifo_uart] [-v]"
+    exit 1
 fi
 
 SYMLINK_PATH="${SYMLINK_PATH:-/dev/ppp_uart}"
@@ -33,7 +37,7 @@ if [ -z "${BRIDGE_BIN:-}" ]; then
     fi
 fi
 PPP_PROFILE="${PPP_PROFILE:-esp32}"
-PPP_CONF="${PPP_CONF:-ppp/ppp.conf}"
+PPP_CONF="${PPP_CONF:-/etc/ppp/ppp.conf}"
 BRIDGE_LOG="${BRIDGE_LOG:-/tmp/uart_pty_bridge.log}"
 BRIDGE_PID_FILE="${BRIDGE_PID_FILE:-/tmp/uart_pty_bridge.pid}"
 PPP_CTRL_SOCK="${PPP_CTRL_SOCK:-/var/run/ppp-esp32}"
@@ -53,8 +57,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [ ! -e "$UART_DEV" ]; then
-    echo "[ERROR] UART device not found: $UART_DEV"
+if [ "$BUS_OPT" = -u ] && [ ! -e "$ENDPOINT" ]; then
+    echo "[ERROR] UART device not found: $ENDPOINT"
     exit 1
 fi
 
@@ -105,9 +109,9 @@ fi
 # Ensure control socket directory exists for `set server /var/run/ppp-esp32`
 mkdir -p /var/run
 
-echo "[1/3] Starting uart_pty_bridge: $UART_DEV <-> $SYMLINK_PATH ..."
-# shellcheck disable=SC2086
-"$BRIDGE_BIN" -u "$UART_DEV" -l "$SYMLINK_PATH" -s 10 $EXTRA_ARGS >"$BRIDGE_LOG" 2>&1 &
+echo "[1/3] Starting uart_pty_bridge: $ENDPOINT <-> $SYMLINK_PATH ..."
+if [ "$BUS_OPT" = -u ]; then set -- "$ENDPOINT" "$@"; fi
+"$BRIDGE_BIN" "$BUS_OPT" "$@" -l "$SYMLINK_PATH" -s 10 >"$BRIDGE_LOG" 2>&1 &
 BRIDGE_PID=$!
 echo "$BRIDGE_PID" > "$BRIDGE_PID_FILE"
 

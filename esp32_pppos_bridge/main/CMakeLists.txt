@@ -1,8 +1,8 @@
-# Older ESP-IDF 5.x releases bundle UART in the driver component.
-if(EXISTS "$ENV{IDF_PATH}/components/esp_driver_uart/CMakeLists.txt")
-    set(uart_component esp_driver_uart)
+# ESP-IDF resolves component dependencies before Kconfig is available.
+if(EXISTS "$ENV{IDF_PATH}/components/esp_driver_spi/CMakeLists.txt")
+    set(bus_components esp_driver_spi esp_driver_gpio esp_driver_uart)
 else()
-    set(uart_component driver)
+    set(bus_components driver)
 endif()
 
 idf_component_register(
@@ -12,6 +12,7 @@ idf_component_register(
         "pppos_bridge.c"
         "nat_portmap.c"
     INCLUDE_DIRS "."
+    PRIV_INCLUDE_DIRS "../../shared"
     REQUIRES
         esp_wifi
         esp_event
@@ -19,5 +20,5 @@ idf_component_register(
         nvs_flash
         lwip
     PRIV_REQUIRES
-        ${uart_component}
+        ${bus_components}
 )
