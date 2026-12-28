@@ -173,12 +173,17 @@ static void ppp_uart_rx_task(void *arg)
     TickType_t last_drop_log = 0;
     uint32_t last_logged_rx_drops = 0;
 
+#if CONFIG_BRIDGE_UART_HW_FLOWCTRL
+    const bool hw_flow_ctrl = true;
+#else
+    const bool hw_flow_ctrl = false;
+#endif
     ESP_LOGI(TAG, "UART RX task started (port=%d, baud=%d, tx=%d, rx=%d, hwfc=%d)",
              CONFIG_BRIDGE_UART_PORT_NUM,
              CONFIG_BRIDGE_UART_BAUDRATE,
              CONFIG_BRIDGE_UART_TX_GPIO,
              CONFIG_BRIDGE_UART_RX_GPIO,
-             CONFIG_BRIDGE_UART_HW_FLOWCTRL);
+             hw_flow_ctrl);
 
     while (1) {
         if (xQueueReceive(s_uart_evt_queue, &evt, portMAX_DELAY) != pdTRUE) {

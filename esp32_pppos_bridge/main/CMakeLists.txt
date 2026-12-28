@@ -1,3 +1,10 @@
+# Older ESP-IDF 5.x releases bundle UART in the driver component.
+if(EXISTS "$ENV{IDF_PATH}/components/esp_driver_uart/CMakeLists.txt")
+    set(uart_component esp_driver_uart)
+else()
+    set(uart_component driver)
+endif()
+
 idf_component_register(
     SRCS
         "main.c"
@@ -11,5 +18,6 @@ idf_component_register(
         esp_netif
         nvs_flash
         lwip
-        driver
+    PRIV_REQUIRES
+        ${uart_component}
 )
