@@ -25,7 +25,12 @@ static uint32_t s_kr260_ip_nbo = 0;
 static void update_forwarding_locked(void)
 {
     if (s_wifi_ready && s_ppp_ready) {
-        nat_portmap_apply(s_wifi_ip_nbo, s_ppp_our_ip_nbo, s_kr260_ip_nbo);
+        esp_err_t err = nat_portmap_apply(pppos_bridge_get_netif(),
+                                          s_wifi_ip_nbo, s_ppp_our_ip_nbo, s_kr260_ip_nbo);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to apply NAT/portmap rules: %s", esp_err_to_name(err));
+            return;
+        }
 
         ip4_addr_t wifi_ip = { .addr = s_wifi_ip_nbo };
         ip4_addr_t kr_ip = { .addr = s_kr260_ip_nbo };

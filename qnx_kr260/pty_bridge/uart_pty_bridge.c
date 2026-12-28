@@ -19,8 +19,7 @@
  *   make linux
  */
 
-#define _XOPEN_SOURCE 600
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include <errno.h>
 #include <fcntl.h>
@@ -84,6 +83,7 @@ static void sleep_brief(long nsec)
 static void dump_hex(const char *dir, const uint8_t *buf, ssize_t len)
 {
     ssize_t show = (len > 32) ? 32 : len;
+    flockfile(stderr);
     fprintf(stderr, "[%s %zd B]", dir, len);
     for (ssize_t i = 0; i < show; i++) {
         fprintf(stderr, " %02x", buf[i]);
@@ -92,6 +92,7 @@ static void dump_hex(const char *dir, const uint8_t *buf, ssize_t len)
         fprintf(stderr, " ...");
     }
     fprintf(stderr, "\n");
+    funlockfile(stderr);
 }
 
 static int write_all(int fd, const uint8_t *buf, size_t len, volatile sig_atomic_t *running)
@@ -324,7 +325,7 @@ int main(int argc, char *argv[])
     }
 
     /* Open custom PL UART strictly with POSIX flags; do NOT call termios on it */
-    ctx.uart_fd = open(ctx.uart_path, O_RDWR);
+    ctx.uart_fd = open(ctx.uart_path, O_RDWR | O_NOCTTY);
     if (ctx.uart_fd < 0) {
         fprintf(stderr, "Error: failed to open UART device '%s': %s\n",
                 ctx.uart_path, strerror(errno));
@@ -405,15 +406,36 @@ int main(int argc, char *argv[])
     signal(SIGPIPE, SIG_IGN);
 
     pthread_t th_rx, th_tx;
-    if (pthread_create(&th_rx, NULL, uart_to_pty_thread, &ctx) != 0 ||
-        pthread_create(&th_tx, NULL, pty_to_uart_thread, &ctx) != 0) {
+    bool rx_started = false;
+    bool tx_started = false;
+
+    if (pthread_create(&th_rx, NULL, uart_to_pty_thread, &ctx) == 0) {
+        rx_started = true;
+        if (pthread_create(&th_tx, NULL, pty_to_uart_thread, &ctx) == 0) {
+            tx_started = true;
+        }
+    }
+
+    if (!rx_started || !tx_started) {
         fprintf(stderr, "Error: failed to create bridge threads\n");
         ctx.running = 0;
+        if (rx_started) {
+            for (int i = 0; i < 20 && !ctx.rx_done; i++) {
+                pthread_kill(th_rx, SIGUSR1);
+                sleep_brief(50 * ZERO_READ_SLEEP_NS);
+            }
+            if (ctx.rx_done) {
+                pthread_join(th_rx, NULL);
+            }
+        }
         if (ctx.symlink_path != NULL) {
             unlink(ctx.symlink_path);
         }
         close(ctx.pty_fd);
         close(ctx.uart_fd);
+        if (!rx_started || ctx.rx_done) {
+            pthread_mutex_destroy(&ctx.stats_lock);
+        }
         return 1;
     }
 
@@ -455,8 +477,13 @@ int main(int argc, char *argv[])
     close(ctx.pty_fd);
 
     print_stats(&ctx);
-    pthread_mutex_destroy(&ctx.stats_lock);
-    fprintf(stdout, "uart_pty_bridge stopped cleanly.\n");
+    if (ctx.rx_done && ctx.tx_done) {
+        pthread_mutex_destroy(&ctx.stats_lock);
+        fprintf(stdout, "uart_pty_bridge stopped cleanly.\n");
+    } else {
+        fprintf(stderr, "warning: worker thread(s) still blocked in driver I/O (rx_done=%d tx_done=%d); exiting without destroying mutex.\n",
+                (int)ctx.rx_done, (int)ctx.tx_done);
+    }
     fflush(stdout);
     return 0;
 }

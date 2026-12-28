@@ -5,6 +5,8 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
+#include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "lwip/init.h"
 #include "lwip/ip4_addr.h"
@@ -21,21 +23,32 @@ static const char *TAG = "pppos_bridge";
 #define PPP_EVT_DOWN       BIT1
 #define PPP_EVT_RECONNECT  BIT2
 
+#define UART_EVT_QUEUE_LEN 20
 #define UART_RX_CHUNK_SIZE 512
+#define UART_TX_CHUNK_SIZE 512
 
 static ppp_pcb *s_ppp = NULL;
 static struct netif s_ppp_netif;
 static EventGroupHandle_t s_evt_group = NULL;
+static QueueHandle_t s_uart_evt_queue = NULL;
+static StreamBufferHandle_t s_tx_stream = NULL;
 static pppos_link_cb_t s_link_cb = NULL;
 
+static volatile bool s_ppp_started = false;
 static volatile bool s_connected = false;
 static volatile uint32_t s_our_ip_nbo = 0;
 static volatile uint32_t s_peer_ip_nbo = 0;
 static volatile uint32_t s_netmask_nbo = 0;
 static volatile uint32_t s_rx_bytes = 0;
 static volatile uint32_t s_tx_bytes = 0;
+static volatile uint32_t s_rx_overflows = 0;
+static volatile uint32_t s_rx_drop_bytes = 0;
+static volatile uint32_t s_tx_drop_bytes = 0;
 
-/* Guard callback signature for lwIP 2.1 (u8_t *) vs lwIP 2.2+ (const void *) */
+/*
+ * Guard callback signature for lwIP 2.1 (u8_t *) vs lwIP 2.2+ (const void *).
+ * Runs inside lwIP tcpip_thread - must stay strictly non-blocking!
+ */
 #if (LWIP_VERSION_MAJOR > 2) || ((LWIP_VERSION_MAJOR == 2) && (LWIP_VERSION_MINOR >= 2))
 static u32_t pppos_output_cb(ppp_pcb *pcb, const void *data, u32_t len, void *ctx)
 #else
@@ -45,13 +58,15 @@ static u32_t pppos_output_cb(ppp_pcb *pcb, u8_t *data, u32_t len, void *ctx)
     (void)pcb;
     (void)ctx;
 
-    int written = uart_write_bytes((uart_port_t)CONFIG_BRIDGE_UART_PORT_NUM,
-                                   (const char *)data, (size_t)len);
-    if (written > 0) {
-        s_tx_bytes += (uint32_t)written;
-        return (u32_t)written;
+    if (len == 0 || s_tx_stream == NULL) {
+        return 0;
     }
-    return 0;
+
+    size_t sent = xStreamBufferSend(s_tx_stream, data, (size_t)len, 0);
+    if (sent < (size_t)len) {
+        s_tx_drop_bytes += (uint32_t)((size_t)len - sent);
+    }
+    return (u32_t)sent;
 }
 
 /* NOTE: Runs inside lwIP tcpip_thread - keep non-blocking! */
@@ -116,11 +131,47 @@ static void ppp_status_cb(ppp_pcb *pcb, int err_code, void *ctx)
     }
 }
 
+static void ppp_uart_tx_task(void *arg)
+{
+    (void)arg;
+    uint8_t tx_buf[UART_TX_CHUNK_SIZE];
+    const uart_port_t uart_num = (uart_port_t)CONFIG_BRIDGE_UART_PORT_NUM;
+    uint32_t last_tx_drops = 0;
+
+    ESP_LOGI(TAG, "UART TX task started (stream_buf=%d B)", CONFIG_BRIDGE_UART_TX_BUF_SIZE);
+
+    while (1) {
+        size_t n = xStreamBufferReceive(s_tx_stream, tx_buf, sizeof(tx_buf), pdMS_TO_TICKS(1000));
+        if (n > 0) {
+            size_t off = 0;
+            while (off < n) {
+                int written = uart_write_bytes(uart_num, (const char *)(tx_buf + off), n - off);
+                if (written < 0) {
+                    ESP_LOGE(TAG, "uart_write_bytes failed (%d)", written);
+                    break;
+                }
+                s_tx_bytes += (uint32_t)written;
+                off += (size_t)written;
+            }
+        }
+
+        uint32_t drops = s_tx_drop_bytes;
+        if (drops != last_tx_drops) {
+            ESP_LOGW(TAG, "TX stream buffer full: dropped +%lu B (total=%lu B)",
+                     (unsigned long)(drops - last_tx_drops), (unsigned long)drops);
+            last_tx_drops = drops;
+        }
+    }
+}
+
 static void ppp_uart_rx_task(void *arg)
 {
     (void)arg;
     uint8_t rx_buf[UART_RX_CHUNK_SIZE];
     const uart_port_t uart_num = (uart_port_t)CONFIG_BRIDGE_UART_PORT_NUM;
+    uart_event_t evt;
+    TickType_t last_drop_log = 0;
+    uint32_t last_logged_rx_drops = 0;
 
     ESP_LOGI(TAG, "UART RX task started (port=%d, baud=%d, tx=%d, rx=%d, hwfc=%d)",
              CONFIG_BRIDGE_UART_PORT_NUM,
@@ -130,12 +181,66 @@ static void ppp_uart_rx_task(void *arg)
              CONFIG_BRIDGE_UART_HW_FLOWCTRL);
 
     while (1) {
-        int len = uart_read_bytes(uart_num, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(50));
-        if (len > 0) {
-            s_rx_bytes += (uint32_t)len;
-            if (s_ppp != NULL) {
-                pppos_input_tcpip(s_ppp, rx_buf, len);
+        if (xQueueReceive(s_uart_evt_queue, &evt, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        switch (evt.type) {
+        case UART_DATA: {
+            size_t avail = 0;
+            if (uart_get_buffered_data_len(uart_num, &avail) != ESP_OK) {
+                break;
             }
+            while (avail > 0) {
+                size_t to_read = (avail > sizeof(rx_buf)) ? sizeof(rx_buf) : avail;
+                int len = uart_read_bytes(uart_num, rx_buf, to_read, 0);
+                if (len <= 0) {
+                    break;
+                }
+                s_rx_bytes += (uint32_t)len;
+                avail = (avail > (size_t)len) ? (avail - (size_t)len) : 0;
+
+                if (s_ppp_started && s_ppp != NULL) {
+                    err_t err = pppos_input_tcpip(s_ppp, rx_buf, len);
+                    if (err != ERR_OK) {
+                        s_rx_drop_bytes += (uint32_t)len;
+                        TickType_t now = xTaskGetTickCount();
+                        if ((now - last_drop_log) >= pdMS_TO_TICKS(1000)) {
+                            uint32_t drops = s_rx_drop_bytes;
+                            ESP_LOGW(TAG, "pppos_input_tcpip err=%d: dropped +%lu B (total=%lu B)",
+                                     (int)err,
+                                     (unsigned long)(drops - last_logged_rx_drops),
+                                     (unsigned long)drops);
+                            last_logged_rx_drops = drops;
+                            last_drop_log = now;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case UART_FIFO_OVF:
+            s_rx_overflows++;
+            ESP_LOGW(TAG, "UART hardware FIFO overflow (count=%lu), flushing RX",
+                     (unsigned long)s_rx_overflows);
+            uart_flush_input(uart_num);
+            xQueueReset(s_uart_evt_queue);
+            break;
+        case UART_BUFFER_FULL:
+            s_rx_overflows++;
+            ESP_LOGW(TAG, "UART RX ring buffer full (count=%lu), flushing RX",
+                     (unsigned long)s_rx_overflows);
+            uart_flush_input(uart_num);
+            xQueueReset(s_uart_evt_queue);
+            break;
+        case UART_PARITY_ERR:
+            ESP_LOGW(TAG, "UART parity error");
+            break;
+        case UART_FRAME_ERR:
+            ESP_LOGW(TAG, "UART frame error");
+            break;
+        default:
+            break;
         }
     }
 }
@@ -145,7 +250,13 @@ static void ppp_ctrl_task(void *arg)
     (void)arg;
 
     ESP_LOGI(TAG, "Starting initial PPPoS negotiation (client mode)...");
-    pppapi_connect(s_ppp, 0);
+    err_t init_err = pppapi_connect(s_ppp, 0);
+    if (init_err == ERR_OK) {
+        s_ppp_started = true;
+    } else {
+        ESP_LOGW(TAG, "Initial pppapi_connect returned err=%d, will retry", (int)init_err);
+        xEventGroupSetBits(s_evt_group, PPP_EVT_RECONNECT);
+    }
 
     while (1) {
         EventBits_t bits = xEventGroupWaitBits(
@@ -172,7 +283,9 @@ static void ppp_ctrl_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(CONFIG_BRIDGE_PPP_RECONNECT_DELAY_MS));
             /* Reuse existing pcb to avoid ESP-IDF/lwIP destroy-recreate pitfalls */
             err_t err = pppapi_connect(s_ppp, 0);
-            if (err != ERR_OK) {
+            if (err == ERR_OK) {
+                s_ppp_started = true;
+            } else {
                 ESP_LOGW(TAG, "pppapi_connect returned err=%d, will retry", (int)err);
                 xEventGroupSetBits(s_evt_group, PPP_EVT_RECONNECT);
             }
@@ -203,8 +316,8 @@ static esp_err_t init_uart(void)
         uart_num,
         CONFIG_BRIDGE_UART_RX_BUF_SIZE,
         CONFIG_BRIDGE_UART_TX_BUF_SIZE,
-        0,
-        NULL,
+        UART_EVT_QUEUE_LEN,
+        &s_uart_evt_queue,
         0));
     ESP_ERROR_CHECK(uart_param_config(uart_num, &uart_cfg));
 
@@ -225,6 +338,9 @@ static esp_err_t init_uart(void)
 #endif
 
     uart_flush_input(uart_num);
+    if (s_uart_evt_queue != NULL) {
+        xQueueReset(s_uart_evt_queue);
+    }
     return ESP_OK;
 }
 
@@ -234,6 +350,11 @@ esp_err_t pppos_bridge_start(pppos_link_cb_t cb)
 
     s_evt_group = xEventGroupCreate();
     if (s_evt_group == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_tx_stream = xStreamBufferCreate(CONFIG_BRIDGE_UART_TX_BUF_SIZE, 1);
+    if (s_tx_stream == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -262,8 +383,13 @@ esp_err_t pppos_bridge_start(pppos_link_cb_t cb)
      * (192.168.10.1) is routed directly over s_ppp_netif.
      */
 
-    xTaskCreate(ppp_uart_rx_task, "ppp_uart_rx", 4096, NULL, 12, NULL);
-    xTaskCreate(ppp_ctrl_task, "ppp_ctrl", 4096, NULL, 10, NULL);
+    /* Create TX and control tasks before RX task; RX also gates on s_ppp_started */
+    if (xTaskCreate(ppp_uart_tx_task, "ppp_uart_tx", 4096, NULL, 12, NULL) != pdPASS ||
+        xTaskCreate(ppp_ctrl_task, "ppp_ctrl", 4096, NULL, 11, NULL) != pdPASS ||
+        xTaskCreate(ppp_uart_rx_task, "ppp_uart_rx", 4096, NULL, 12, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create PPPoS FreeRTOS tasks");
+        return ESP_ERR_NO_MEM;
+    }
 
     return ESP_OK;
 }
@@ -279,4 +405,9 @@ void pppos_bridge_get_status(pppos_status_t *out)
     out->netmask_nbo = s_netmask_nbo;
     out->rx_bytes = s_rx_bytes;
     out->tx_bytes = s_tx_bytes;
+}
+
+struct netif *pppos_bridge_get_netif(void)
+{
+    return &s_ppp_netif;
 }

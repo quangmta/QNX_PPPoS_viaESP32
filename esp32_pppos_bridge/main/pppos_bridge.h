@@ -24,8 +24,11 @@ typedef struct {
  */
 typedef void (*pppos_link_cb_t)(bool up, uint32_t our_ip_nbo, uint32_t peer_ip_nbo);
 
+struct netif;
+
 esp_err_t pppos_bridge_start(pppos_link_cb_t cb);
 void pppos_bridge_get_status(pppos_status_t *out);
+struct netif *pppos_bridge_get_netif(void);
 
 #ifdef __cplusplus
 }

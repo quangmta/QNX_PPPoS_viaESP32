@@ -75,6 +75,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGI(TAG, "STA got IP=" IPSTR " GW=" IPSTR,
                  IP2STR(&evt->ip_info.ip), IP2STR(&evt->ip_info.gw));
         notify_ip_change(true, evt->ip_info.ip.addr);
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP) {
+        ESP_LOGW(TAG, "STA lost IP (DHCP lease expired or renewed)");
+        notify_ip_change(false, 0);
     }
 #endif
 }
@@ -101,20 +104,35 @@ esp_err_t wifi_manager_start(wifi_ip_cb_t cb)
 #if CONFIG_BRIDGE_WIFI_MODE_STA
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        IP_EVENT, IP_EVENT_STA_LOST_IP, &wifi_event_handler, NULL, NULL));
 #endif
 
     wifi_config_t wifi_cfg;
     memset(&wifi_cfg, 0, sizeof(wifi_cfg));
 
 #if CONFIG_BRIDGE_WIFI_MODE_AP
+    size_t raw_ssid_len = strlen(CONFIG_BRIDGE_AP_SSID);
+    if (raw_ssid_len == 0) {
+        ESP_LOGE(TAG, "CONFIG_BRIDGE_AP_SSID must not be empty");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (raw_ssid_len >= sizeof(wifi_cfg.ap.ssid)) {
+        ESP_LOGW(TAG, "CONFIG_BRIDGE_AP_SSID exceeds %u bytes, truncating",
+                 (unsigned)(sizeof(wifi_cfg.ap.ssid) - 1));
+    }
     strlcpy((char *)wifi_cfg.ap.ssid, CONFIG_BRIDGE_AP_SSID, sizeof(wifi_cfg.ap.ssid));
-    wifi_cfg.ap.ssid_len = (uint8_t)strlen(CONFIG_BRIDGE_AP_SSID);
+    wifi_cfg.ap.ssid_len = (uint8_t)strlen((char *)wifi_cfg.ap.ssid);
     wifi_cfg.ap.channel = CONFIG_BRIDGE_AP_CHANNEL;
     wifi_cfg.ap.max_connection = CONFIG_BRIDGE_AP_MAX_CONN;
 
     size_t pass_len = strlen(CONFIG_BRIDGE_AP_PASSWORD);
     if (pass_len == 0) {
         wifi_cfg.ap.authmode = WIFI_AUTH_OPEN;
+    } else if (pass_len < 8 || pass_len >= sizeof(wifi_cfg.ap.password)) {
+        ESP_LOGE(TAG, "Invalid CONFIG_BRIDGE_AP_PASSWORD length (%u): must be 0 (Open) or 8..%u chars (WPA2-PSK)",
+                 (unsigned)pass_len, (unsigned)(sizeof(wifi_cfg.ap.password) - 1));
+        return ESP_ERR_INVALID_ARG;
     } else {
         strlcpy((char *)wifi_cfg.ap.password, CONFIG_BRIDGE_AP_PASSWORD,
                 sizeof(wifi_cfg.ap.password));
@@ -127,7 +145,10 @@ esp_err_t wifi_manager_start(wifi_ip_cb_t cb)
     strlcpy((char *)wifi_cfg.sta.ssid, CONFIG_BRIDGE_STA_SSID, sizeof(wifi_cfg.sta.ssid));
     strlcpy((char *)wifi_cfg.sta.password, CONFIG_BRIDGE_STA_PASSWORD,
             sizeof(wifi_cfg.sta.password));
-    wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    /* Allow Open when no password is set, or WPA/WPA2/WPA3 when a password is configured */
+    wifi_cfg.sta.threshold.authmode = (CONFIG_BRIDGE_STA_PASSWORD[0] == '\0')
+                                      ? WIFI_AUTH_OPEN
+                                      : WIFI_AUTH_WPA_PSK;
     wifi_cfg.sta.pmf_cfg.capable = true;
     wifi_cfg.sta.pmf_cfg.required = false;
 

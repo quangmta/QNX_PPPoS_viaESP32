@@ -12,6 +12,8 @@
 | `UART_CTS` *(tùy chọn)* | `<───` | `GPIO18` (`RTS2`) | Bật khi baud ≥ `460800` |
 | `GND` | `───` | `GND` | **Bắt buộc nối chung GND** |
 
+> **Lưu ý cho ESP32-WROVER (có PSRAM)**: các module **ESP32-WROVER** dùng sẵn **`GPIO16` / `GPIO17`** cho chip PSRAM nội bộ — **không được** dùng 2 chân mặc định này cho UART2! Hãy đổi `UART TX GPIO` / `UART RX GPIO` sang chân GPIO rảnh khác trong `idf.py menuconfig`.
+>
 > Nếu dùng **ESP32-C3** (chỉ có `UART0` và `UART1`) hoặc **ESP32-S3**, chỉnh lại `UART Port Number` và số chân GPIO trong `idf.py menuconfig` → `QNX PPPoS Bridge Configuration` → `UART`.
 
 ## Lưu ý cho IP core UART tự build trên FPGA PL

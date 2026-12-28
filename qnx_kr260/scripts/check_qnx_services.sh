@@ -3,8 +3,14 @@
 
 ESP32_PPP_IP="${1:-192.168.10.2}"
 
-echo "=== 1. io-sock & /dev/tun ==="
+echo "=== 1. io-sock, /dev/tun & devc-pty ==="
 ls -l /dev/socket /dev/tun /dev/tap 2>&1 || true
+if pidin 2>/dev/null | grep -iq devc-pty; then
+    echo "OK: devc-pty is running"
+else
+    echo "WARNING: devc-pty does not appear to be running (required by posix_openpt() in uart_pty_bridge)"
+fi
+ls -l /dev/ptyp0 /dev/ttyp0 2>/dev/null || true
 
 echo ""
 echo "=== 2. Network interfaces ==="

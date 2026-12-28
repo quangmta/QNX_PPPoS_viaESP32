@@ -7,7 +7,7 @@ CONFIG_LWIP_PPP_SUPPORT=y
 CONFIG_LWIP_PPP_NOTIFY_PHASE_SUPPORT=y
 # Disabled by default to avoid authentication overhead on direct UART link
 # (Enable if you configure PAP/CHAP on QNX ppp.conf)
-CONFIG_LWIP_PPP_PAP_SUPPORT=y
+CONFIG_LWIP_PPP_PAP_SUPPORT=n
 CONFIG_LWIP_PPP_CHAP_SUPPORT=n
 # Keep IPv6 off on PPP link to speed up negotiation and save RAM
 CONFIG_LWIP_PPP_ENABLE_IPV6=n

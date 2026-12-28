@@ -63,7 +63,7 @@ Dự án triển khai **Phương án 1 (UART + PPPoS chuẩn)**, thiết kế t�
 
 Xem chi tiết tại [docs/WIRING_KR260_ESP32.md](docs/WIRING_KR260_ESP32.md). Tóm tắt:
 - **Bắt buộc chung GND** và dùng đúng **mức logic 3.3V** (PMOD/HDIO bank 3.3V trên KR260).
-- Mặc định trên ESP32: `TX = GPIO17` → KR260 RX, `RX = GPIO16` ← KR260 TX.
+- Mặc định trên ESP32: `TX = GPIO17` → KR260 RX, `RX = GPIO16` ← KR260 TX *(lưu ý: **ESP32-WROVER** có PSRAM dùng sẵn GPIO16/17, phải đổi chân trong `menuconfig`)*.
 - Khuyến nghị nối thêm **RTS/CTS** (`GPIO18`/`GPIO19`) khi chạy baudrate ≥ `460800`.
 
 ---
