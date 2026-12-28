@@ -8,8 +8,8 @@ Dự án kết nối PC với KR260 chạy QNX 8.0 qua Wi-Fi của ESP32. **SPI 
 PC ── Wi-Fi ── ESP32 (lwIP PPP client, NAT, SPI master)
                      ⇅ SPI mode 0 + DATA_READY + RX_READY
                FPGA PL (SPI slave, hai FIFO 16 KiB)
-                     ⇅ AXI4-Lite
-               KR260 QNX (uart_pty_bridge → PTY → ppp → tun)
+                     ⇅ AXI4-Lite + IRQ
+               KR260 QNX (devc-spi-slave → /dev/fifo_spi → uart_pty_bridge → PTY → ppp → tun)
 ```
 
 Xem [hướng dẫn SPI trên KR260](docs/SPI_KR260.md) để tích hợp RTL, đấu dây, chọn địa chỉ AXI, chạy QNX và kiểm thử. IP UART cũ không xử lý giao dịch SPI.
@@ -89,7 +89,9 @@ Các tùy chọn quan trọng trong `menuconfig`:
 
 ## 3. Build & chạy phía KR260 (QNX 8.0)
 
-### 3.1. Cross-compile `uart_pty_bridge` trên máy host (đã cài QNX SDP 8.0)
+### 3.1. Build driver và PTY bridge bằng QNX SDP 8.0
+
+Trước khi build, sửa `PL_SPI_AXI_BASE` và `PL_SPI_IRQ` trong [pl_spi.h](qnx_kr260/pty_bridge/pl_spi.h) theo thiết kế Vivado và BSP. Xem [cách nối IRQ và kiểm tra địa chỉ](docs/SPI_KR260.md). Nếu dùng SPI, hãy dừng đường MMIO cũ trước khi khởi động driver.
 
 ```bash
 source ~/qnx800/qnxsdp-env.sh
@@ -97,12 +99,13 @@ cd qnx_kr260/pty_bridge
 make
 ```
 
-*(Có thể test biên dịch nhanh trên Linux bằng `make linux`.)*
+`make` tạo hai binary QNX. `make linux` chỉ biên dịch PTY bridge cho Linux.
 
 ### 3.2. Copy lên KR260 và cấu hình
 
 Copy các file sau lên KR260 (VD vào `/opt/pppos/`):
 - `qnx_kr260/pty_bridge/uart_pty_bridge`
+- `qnx_kr260/pty_bridge/devc-spi-slave` cho phương án C
 - `qnx_kr260/scripts/*.sh`
 - `qnx_kr260/ppp/ppp.conf` → copy vào `/etc/ppp/ppp.conf`
 
@@ -112,7 +115,7 @@ Trên KR260 (quyền `root`):
 mkdir -p /etc/ppp
 cp /opt/pppos/ppp.conf /etc/ppp/ppp.conf
 chmod 600 /etc/ppp/ppp.conf
-chmod +x /opt/pppos/*.sh /opt/pppos/uart_pty_bridge
+chmod +x /opt/pppos/*.sh /opt/pppos/uart_pty_bridge /opt/pppos/devc-spi-slave
 ```
 
 > **Lưu ý route trên KR260:**
@@ -121,7 +124,18 @@ chmod +x /opt/pppos/*.sh /opt/pppos/uart_pty_bridge
 
 ### 3.3. Khởi động PPPoS
 
-**SPI**. Trước khi build, sửa `PL_SPI_AXI_BASE` trong [pl_spi.h](qnx_kr260/pty_bridge/pl_spi.h) theo địa chỉ vật lý của `spi_ppp_slave` trong Vivado Address Editor. `0xA0000000ULL` là giá trị mẫu. Mỗi lần đổi địa chỉ, chạy lại `make` trong `qnx_kr260/pty_bridge` và chép binary mới lên KR260. Nạp bitstream tương ứng trước khi chạy.
+**SPI qua driver IRQ (phương án C)**. Nạp bitstream có chân `irq`. Chạy driver một lần trên KR260 nếu BSP chưa chạy sẵn. Chờ log `/dev/fifo_spi ready` rồi khởi động PPP.
+
+```sh
+/opt/pppos/devc-spi-slave &
+SPI_PID=$!
+# Sau khi driver báo ready
+/opt/pppos/start_pppos.sh --spi-dev
+```
+
+`stop_pppos.sh` chỉ dừng PPP và PTY bridge. Nếu đã chạy driver thủ công như trên, dùng `kill "$SPI_PID"` và `wait "$SPI_PID"` trong cùng shell sau khi dừng bridge. Dừng driver trước khi nạp lại PL hoặc chạy MMIO trực tiếp.
+
+**SPI qua MMIO trực tiếp**. Chỉ chạy khi driver đã dừng.
 
 ```sh
 /opt/pppos/start_pppos.sh --spi

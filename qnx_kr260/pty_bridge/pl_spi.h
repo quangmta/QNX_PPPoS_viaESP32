@@ -5,12 +5,17 @@
 
 /* Replace this example with the PS physical base in Vivado Address Editor. */
 #define PL_SPI_AXI_BASE 0xA0000000ULL
+/* Example for pl_ps_irq0[0]. Verify the interrupt vector in the QNX BSP. */
+#define PL_SPI_IRQ 121
+#define PL_SPI_PATH "/dev/fifo_spi"
+#define PL_IRQ_CAPABLE UINT32_C(0x80000000)
 
 /* QNX AArch64 little-endian. Each aperture is stable until POP/PUSH.
  * One RX reader, one TX writer. No byte accesses to the AXI slave. */
 enum {
     PL_MAP_SIZE = 4096, PL_ID = 0x53504931,
     PL_STATUS = 0x04, PL_POP = 0x08, PL_PUSH = 0x0c, PL_ERRORS = 0x10,
+    PL_IRQ_ENABLE = 0x14,
     PL_RX = 0x400, PL_TX = 0x800, PL_HAS_RX = 1, PL_CAN_TX = 2
 };
 

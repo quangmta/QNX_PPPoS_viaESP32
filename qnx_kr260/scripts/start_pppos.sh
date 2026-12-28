@@ -2,6 +2,7 @@
 # Start uart_pty_bridge + QNX 8.0 `ppp` (server mode) for ESP32 PPPoS link.
 #
 # Usage:
+#   ./start_pppos.sh --spi-dev [-v]  (IRQ resource manager)
 #   ./start_pppos.sh --spi [-v]
 #   ./start_pppos.sh [/dev/fifo_uart] [-v]  (legacy UART)
 #
@@ -14,7 +15,10 @@ set -eu
 
 BUS_OPT=-u
 ENDPOINT=/dev/fifo_uart
-if [ "${1:-}" = "--spi" ]; then
+if [ "${1:-}" = "--spi-dev" ]; then
+    ENDPOINT=/dev/fifo_spi
+    shift
+elif [ "${1:-}" = "--spi" ]; then
     BUS_OPT=-a
     ENDPOINT=SPI
     shift
@@ -23,7 +27,7 @@ elif [ "$#" -gt 0 ] && [ "$1" != "-v" ]; then
     shift
 fi
 if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "-v" ]; }; then
-    echo "Usage: $0 [--spi | /dev/fifo_uart] [-v]"
+    echo "Usage: $0 [--spi-dev | --spi | /dev/fifo_uart] [-v]"
     exit 1
 fi
 
@@ -57,8 +61,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [ "$BUS_OPT" = -a ] && [ -e /dev/fifo_spi ]; then
+    echo "[ERROR] /dev/fifo_spi exists. Use --spi-dev or stop devc-spi-slave before direct MMIO."
+    exit 1
+fi
 if [ "$BUS_OPT" = -u ] && [ ! -e "$ENDPOINT" ]; then
-    echo "[ERROR] UART device not found: $ENDPOINT"
+    echo "[ERROR] Device not found: $ENDPOINT"
+    if [ "$ENDPOINT" = /dev/fifo_spi ]; then
+        echo "        Load the IRQ bitstream and start devc-spi-slave first."
+    fi
     exit 1
 fi
 

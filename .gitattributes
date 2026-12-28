@@ -1,0 +1,3 @@
+qnx_kr260/scripts/*.sh text eol=lf
+qnx_kr260/ppp/*.conf text eol=lf
+qnx_kr260/pty_bridge/Makefile text eol=lf

@@ -21,7 +21,10 @@ LINUX_TARGET := uart_pty_bridge.linux
 
 .PHONY: all linux clean
 
-all: $(TARGET)
+all: $(TARGET) devc-spi-slave
+
+devc-spi-slave: devc_spi_slave.c spi_stream.h pl_spi.h ../../shared/spi_frame.h
+	$(QCC) $(QCFLAGS) -o $@ $< $(QLDFLAGS)
 
 $(TARGET): $(SRC)
 	$(QCC) $(QCFLAGS) -o $@ $< $(QLDFLAGS)
@@ -32,4 +35,4 @@ $(LINUX_TARGET): $(SRC)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 clean:
-	rm -f $(TARGET) $(LINUX_TARGET) *.o
+	rm -f $(TARGET) $(LINUX_TARGET) devc-spi-slave *.o

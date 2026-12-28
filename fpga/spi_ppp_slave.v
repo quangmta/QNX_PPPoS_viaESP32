@@ -17,7 +17,10 @@ module spi_ppp_slave (
     output reg s_axi_rvalid, input wire s_axi_rready,
 
     input wire spi_cs_n, input wire spi_sclk, input wire spi_mosi,
-    output reg spi_miso, output wire data_ready, output wire rx_ready
+    output reg spi_miso, output wire data_ready, output wire rx_ready,
+    (* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 irq INTERRUPT",
+       X_INTERFACE_PARAMETER = "SENSITIVITY LEVEL_HIGH" *)
+    output reg irq
 );
     wire clk = s_axi_aclk;
     wire rst = !s_axi_aresetn;
@@ -45,6 +48,12 @@ module spi_ppp_slave (
     wire tx_full = (tx_wr == (tx_rd ^ 5'h10));
     wire rx_valid = rx_wr != rx_rd;
     wire tx_valid = tx_wr != tx_rd;
+    reg [1:0] irq_enable;
+    wire [1:0] ready = {!tx_full, rx_valid};
+    // Level sources. Software arms only the directions with a pending request.
+    // Register the output so pointer transitions cannot glitch the GIC input.
+    always @(posedge clk)
+        irq <= !rst && |(ready & irq_enable);
     assign data_ready = !rst && tx_valid;
     assign rx_ready = !rst && !rx_full;
 
@@ -60,6 +69,7 @@ module spi_ppp_slave (
     wire tx_write = aligned && wa[11:10] == 2 && !tx_full;
     wire push = aligned && wa == 12'h00c && wd == 1 && !tx_full;
     wire pop = aligned && wa == 12'h008 && wd == 1 && rx_valid;
+    wire set_mask = aligned && wa == 12'h014;
 
     always @(posedge clk) begin
         if (rst) begin
@@ -69,6 +79,7 @@ module spi_ppp_slave (
             s_axi_bresp <= 0;
             tx_wr <= 0;
             rx_rd <= 0;
+            irq_enable <= 0;
         end else begin
             if (s_axi_awready && s_axi_awvalid) begin
                 wa <= s_axi_awaddr;
@@ -84,7 +95,8 @@ module spi_ppp_slave (
                 have_data <= 0;
                 have_addr <= 0;
                 s_axi_bvalid <= 1;
-                s_axi_bresp <= (tx_write || push || pop) ? 2'b00 : 2'b10;
+                s_axi_bresp <= (tx_write || push || pop || set_mask) ? 2'b00 : 2'b10;
+                if (set_mask) irq_enable <= wd[1:0];
                 if (push) tx_wr <= tx_wr + 1'b1;
                 if (pop) rx_rd <= rx_rd + 1'b1;
             end
@@ -118,8 +130,9 @@ module spi_ppp_slave (
                 s_axi_rresp <= 0;
                 case (s_axi_araddr)
                     12'h000: s_axi_rdata <= 32'h53504931;
-                    12'h004: s_axi_rdata <= {30'b0, !tx_full, rx_valid};
+                    12'h004: s_axi_rdata <= {1'b1, 29'b0, ready}; // bit 31: IRQ capable
                     12'h010: s_axi_rdata <= errors;
+                    12'h014: s_axi_rdata <= {30'b0, irq_enable};
                     default: begin
                         if (s_axi_araddr[11:10] == 1 && s_axi_araddr[1:0] == 0 && rx_valid) begin
                             read_pending <= 1;

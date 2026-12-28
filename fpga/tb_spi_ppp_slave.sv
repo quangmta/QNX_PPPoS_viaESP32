@@ -2,7 +2,7 @@
 module tb_spi_ppp_slave;
     reg clk=0, resetn=0, cs=1, sclk=0, mosi=0;
     always #5 clk = ~clk;
-    wire miso, data_ready, rx_ready;
+    wire miso, data_ready, rx_ready, irq;
     reg [11:0] aw, ar;
     reg [31:0] wd;
     reg av=0, wv=0, rv=0;
@@ -17,7 +17,7 @@ module tb_spi_ppp_slave;
         .s_axi_araddr(ar), .s_axi_arprot(3'b0), .s_axi_arvalid(rv), .s_axi_arready(r_ready),
         .s_axi_rdata(rd), .s_axi_rvalid(valid), .s_axi_rready(1'b1), .s_axi_rresp(rr),
         .spi_cs_n(cs), .spi_sclk(sclk), .spi_mosi(mosi), .spi_miso(miso),
-        .data_ready(data_ready), .rx_ready(rx_ready)
+        .data_ready(data_ready), .rx_ready(rx_ready), .irq(irq)
     );
 
     task automatic put(input [11:0] addr, input [31:0] word);
@@ -73,20 +73,30 @@ module tb_spi_ppp_slave;
     initial begin
         #100; resetn=1;
         check_read(0,32'h53504931);
-        check_read(4,2);
+        check_read(4,32'h80000002);
+        check_read(20,0);
+        if (irq !== 0) $fatal(1,"IRQ enabled after reset");
+        put(20,1);
         for(i=0;i<256;i=i+1) put('h800+4*i,pattern(i,1));
         put(12,1);
         if (!data_ready) $fatal(1,"missing DATA_READY");
         transfer(117,2,1);
         check_read(16,1);
-        check_read(4,2);
+        check_read(4,32'h80000002);
+        if (irq !== 0) $fatal(1,"short transaction triggered RX IRQ");
         transfer(8192,2,1);
         if (data_ready) $fatal(1,"stale DATA_READY");
-        check_read(4,3);
+        check_read(4,32'h80000003);
+        if (irq !== 1) $fatal(1,"missing RX IRQ");
+        put(20,0); check_read(20,0);
+        if (irq !== 0) $fatal(1,"IRQ not masked");
+        put(20,1); check_read(20,1);
+        if (irq !== 1) $fatal(1,"lost RX IRQ when rearmed");
         for(i=0;i<256;i=i+1) check_read('h400+4*i,pattern(i,2));
         put(8,1);
         transfer(8192,-1,-1);
-        check_read(4,2);
+        check_read(4,32'h80000002);
+        if (irq !== 0) $fatal(1,"stale RX IRQ");
         for(i=0;i<16;i=i+1) transfer(8192,i,-1);
         if (rx_ready) $fatal(1,"full RX ring");
         // A full RX ring must not prevent draining the TX ring.
@@ -99,9 +109,18 @@ module tb_spi_ppp_slave;
             check_read('h400,pattern(0,i));
             put(8,1);
         end
-        check_read(4,2);
+        check_read(4,32'h80000002);
         if (!rx_ready) $fatal(1,"stuck RX_READY");
-        $display("PASS SPI/AXI full duplex, short CS, idle, FIFO wrap and backpressure");
+        // Fill TX, then free one slot. TX space must signal only when enabled.
+        for(i=0;i<256;i=i+1) put('h800+4*i,pattern(i,0));
+        for(i=0;i<16;i=i+1) put(12,1);
+        put(20,2); check_read(4,32'h80000000);
+        if (irq !== 0) $fatal(1,"TX IRQ asserted while full");
+        transfer(8192,-1,0);
+        if (irq !== 1) $fatal(1,"TX space IRQ missing");
+        put(20,0); check_read(20,0);
+        if (irq !== 0) $fatal(1,"TX IRQ not masked");
+        $display("PASS SPI/AXI full duplex, FIFO wrap, backpressure and level IRQs");
         $finish;
     end
     initial #25000000 $fatal(1,"timeout");

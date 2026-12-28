@@ -8,6 +8,7 @@ esp32_pppos_bridge/dependencies.lock
 # QNX build outputs
 qnx_kr260/pty_bridge/uart_pty_bridge
 qnx_kr260/pty_bridge/uart_pty_bridge.linux
+qnx_kr260/pty_bridge/devc-spi-slave
 qnx_kr260/pty_bridge/*.o
 
 # Logs & temp

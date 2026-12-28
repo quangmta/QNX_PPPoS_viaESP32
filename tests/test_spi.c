@@ -1,7 +1,39 @@
 /* Host test of the exact frame codec and MMIO routines used by both endpoints. */
 #include <assert.h>
 #include <stdio.h>
-#include "../qnx_kr260/pty_bridge/pl_spi.h"
+#include "../qnx_kr260/pty_bridge/spi_stream.h"
+
+static void test_irq_stream(void)
+{
+    uint32_t regs[PL_MAP_SIZE / 4] = {0};
+    spi_stream_t s = { .regs = regs };
+    const uint8_t data[] = {0x7e, 0, 0x7d, 0xff, 0x7e};
+    regs[PL_STATUS/4] = PL_IRQ_CAPABLE;
+    assert(!spi_peek(&s, SLOT_MAX));
+    assert(!pl_send(regs, data, sizeof(data)));
+    spi_arm(&s, 1, 1);
+    assert(regs[PL_IRQ_ENABLE/4] == (PL_HAS_RX | PL_CAN_TX));
+    regs[PL_STATUS/4] |= PL_CAN_TX;
+    assert(pl_send(regs, data, sizeof(data)) == (int)sizeof(data));
+    spi_arm(&s, 1, 0);
+    assert(regs[PL_IRQ_ENABLE/4] == PL_HAS_RX);
+    memcpy(regs + PL_RX/4, regs + PL_TX/4, SLOT_BYTES);
+    regs[PL_STATUS/4] |= PL_HAS_RX;
+    assert(!spi_peek(&s, 0) && !regs[PL_POP/4]);
+    assert(spi_peek(&s, 2) == 2 && regs[PL_POP/4]);
+    assert(!memcmp(s.rx + s.pos, data, 2));
+    s.pos += 2;
+    regs[PL_POP/4] = 0;
+    regs[PL_RX/4 + 1] ^= 1;
+    assert(spi_peek(&s, SLOT_MAX) == 3 && !regs[PL_POP/4]);
+    assert(!memcmp(s.rx + s.pos, data + 2, 3));
+    s.pos += 3;
+    assert(!spi_peek(&s, SLOT_MAX) && regs[PL_POP/4] && s.bad_slots == 1);
+    spi_arm(&s, 0, 1);
+    assert(regs[PL_IRQ_ENABLE/4] == PL_CAN_TX);
+    spi_arm(&s, 0, 0);
+    assert(!regs[PL_IRQ_ENABLE/4]);
+}
 
 int main(void)
 {
@@ -32,6 +64,7 @@ int main(void)
     }
     slot[2] = slot[3] = 255;
     assert(slot_decode(slot) < 0);
-    puts("PASS CRC, framing, lengths, corruption, MMIO and flow control");
+    test_irq_stream();
+    puts("PASS CRC, framing, MMIO, flow control, partial reads and IRQ mask");
     return 0;
 }

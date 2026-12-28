@@ -1,6 +1,6 @@
 # SPI giữa ESP32 và FPGA trên KR260
 
-ESP32 là SPI master và PPP client. FPGA làm SPI slave, có hai FIFO độc lập trong PL. Trên KR260, chương trình `uart_pty_bridge` chạy với tùy chọn `-a` để truy cập AXI4-Lite trực tiếp từ QNX. Tên chương trình và PTY `/dev/ppp_uart` được giữ để dùng lại profile PPP. Ở chế độ SPI, chương trình không mở UART, không yêu cầu driver SPI của PS và không dùng RTS/CTS.
+ESP32 là SPI master và PPP client. FPGA làm SPI slave, có hai FIFO độc lập trong PL. **Phương án C** dùng [devc-spi-slave](../qnx_kr260/pty_bridge/devc_spi_slave.c) để quản lý MMIO, CRC và ngắt. PTY bridge đọc và ghi luồng PPP qua `/dev/fifo_spi`. Tên PTY `/dev/ppp_uart` được giữ để dùng lại profile PPP. Driver SPI master `spi-xzynq-ultrascale` của BSP không điều khiển IP này.
 
 ## 1. Tích hợp vào Vivado
 
@@ -8,7 +8,8 @@ ESP32 là SPI master và PPP client. FPGA làm SPI slave, có hai FIFO độc l�
 2. Nối master AXI của PS qua SmartConnect tới cổng slave AXI4-Lite 32 bit của module. Nối `s_axi_aclk` với clock PL 100 MHz và `s_axi_aresetn` với reset đồng bộ tích cực thấp của cùng miền clock.
 3. Trong Address Editor, cấp một vùng MMIO riêng, căn 4 KiB và ghi lại **địa chỉ vật lý cơ sở nhìn từ PS**. Chỉ 4096 byte đầu được dùng. Kiểm tra địa chỉ không trùng RAM hay ngoại vi khác và không có driver khác truy cập khối này.
 4. Đưa sáu tín hiệu SPI và handshake ra ngoài. Gán chân XDC theo đúng đầu nối và VCCO của thiết kế KR260. Chọn mức logic tương thích 3,3 V với ESP32 hoặc dùng bộ chuyển mức phù hợp. Nối chung GND. Không nối GPIO18/19 với RTS/CTS cũ khi chuyển sang SPI.
-5. Kiểm tra timing sau place & route, tạo bitstream và nạp PL trước khi chạy bridge QNX. Không nạp lại PL khi chương trình còn truy cập MMIO.
+5. Với phương án C, nối `irq` tới một ngõ PL → PS còn trống. Ví dụ, bật `pl_ps_irq0` trong Zynq UltraScale+ MPSoC và đưa `irq` vào bit 0 qua `xlconcat` nếu cần. Dùng ngắt riêng, tích cực mức cao. Không nối tín hiệu này ra chân ESP32. Theo [AMD PG201](https://docs.amd.com/r/en-US/zynq_ultra_ps_e/Programmable-Logic-Clocks-and-Interrupts), `pl_ps_irq0[0]` ứng với GIC ID 121. Xác nhận lại vector QNX với BSP và thiết kế thực tế.
+6. Kiểm tra timing sau place & route, tạo bitstream và nạp PL trước khi chạy driver. Không nạp lại PL khi chương trình còn truy cập MMIO.
 
 | ESP32 mặc định | Hướng từ ESP32 | Cổng RTL | Ý nghĩa |
 |---|---|---|---|
@@ -26,13 +27,14 @@ Dành riêng bus này cho FPGA vì MISO được lái cả khi CS cao. Giữ CS 
 
 Từ ESP-IDF Terminal ở thư mục `esp32_pppos_bridge`, chạy `idf.py menuconfig` rồi chọn **QNX PPPoS Bridge Configuration → Transport between ESP32 and KR260 → SPI master to FPGA slave**. Kiểm tra các GPIO và tốc độ trong **SPI master**. Chạy `idf.py build`, sau đó `idf.py -p COM11 flash monitor` nếu board vẫn ở COM11. UART console và cổng nạp giữ nguyên.
 
-Trong [pl_spi.h](../qnx_kr260/pty_bridge/pl_spi.h), thay giá trị mẫu dưới đây bằng địa chỉ vật lý của SPI trong Vivado Address Editor, căn 4 KiB.
+Trong [pl_spi.h](../qnx_kr260/pty_bridge/pl_spi.h), thay hai giá trị mẫu bằng địa chỉ vật lý của SPI trong Vivado Address Editor, căn 4 KiB, và số ngắt mà BSP QNX gán cho tín hiệu đã nối.
 
 ```c
 #define PL_SPI_AXI_BASE 0xA0000000ULL
+#define PL_SPI_IRQ 121
 ```
 
-Địa chỉ được biên dịch vào `uart_pty_bridge`. Mỗi lần đổi địa chỉ, build lại trên máy có QNX SDP 8.0 và chép binary mới lên KR260. Chạy từ gốc repo sau khi nạp môi trường SDP.
+Mỗi lần đổi địa chỉ hoặc IRQ, build lại trên máy có QNX SDP 8.0 và chép cả `devc-spi-slave` và `uart_pty_bridge` mới lên KR260. Chạy từ gốc repo sau khi nạp môi trường SDP.
 
 ```sh
 cd qnx_kr260/pty_bridge
@@ -41,12 +43,28 @@ make
 
 Copy binary và scripts theo [README](../README.md). Đặt profile tại `/etc/ppp/ppp.conf`. Kiểm tra route trước khi chạy vì profile mẫu thay default route. Nếu cần giữ Ethernet làm mặc định, chỉ thêm route cho subnet Wi-Fi. Cần `io-sock`, `/dev/tun`, PTY và quyền ánh xạ vùng vật lý đã cấp. Chỉ dùng địa chỉ lấy từ thiết kế đã nạp. Địa chỉ sai có thể gây lỗi bus khi đọc ID.
 
+### SPI qua Resource Manager
+
+Driver cần quyền ánh xạ đúng vùng vật lý, đăng ký tên thiết bị và [gắn ngắt](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/interruptattachevent.html). Kiểm tra chính sách QNX cho các quyền này. Nếu BSP đã chạy driver thì bỏ bước chạy thủ công.
+
 ```sh
-/opt/pppos/start_pppos.sh --spi
+cd /opt/pppos
+./devc-spi-slave >/tmp/devc-spi-slave.log 2>&1 &
+SPI_PID=$!
+# Chờ dòng /dev/fifo_spi ready trong log
+cat /tmp/devc-spi-slave.log
+ls -l /dev/fifo_spi
+./start_pppos.sh --spi-dev
 tail -f /tmp/uart_pty_bridge.log
 ```
 
-Bridge kiểm tra ID, tạo PTY rồi script khởi động `ppp -dedicated esp32`. `set speed` trong profile chỉ dành cho PTY. MTU/MRU 1500 có thể đi qua nhiều giao dịch SPI. Dừng bằng `/opt/pppos/stop_pppos.sh` trước khi đổi bitstream hoặc transport.
+Script truyền `-u /dev/fifo_spi` cho PTY bridge. Driver chỉ cho phép một lần mở thiết bị, một yêu cầu đọc và một yêu cầu ghi đang chờ. Mỗi lần ghi nhận tối đa 1018 byte, bridge gửi tiếp phần còn lại. Đọc ngắn giữ phần dư cho lần đọc kế tiếp. Với `O_NONBLOCK`, thao tác chưa sẵn sàng trả `EAGAIN`. Khi đọc hoặc ghi chờ, driver lưu yêu cầu, bật nguồn IRQ tương ứng và vẫn phục vụ chiều kia. Khi FIFO sẵn sàng, pulse ngắt đánh thức vòng dispatch để trả lời client. Khối sai CRC bị bỏ. Không dùng `cat /dev/fifo_spi` trong lúc bridge hoạt động.
+
+Để dừng, chạy `./stop_pppos.sh`. Nếu chính bạn khởi động driver trong shell trên, chạy tiếp `kill "$SPI_PID"` rồi `wait "$SPI_PID"`. Driver tắt nguồn IRQ và ghi thống kê vào log khi thoát. Nếu driver do BSP khởi động thì dừng qua dịch vụ tương ứng. Phải dừng cả driver lẫn bridge trước khi nạp lại PL.
+
+### Phương án dự phòng
+
+Khi không chạy driver, dùng `/opt/pppos/start_pppos.sh --spi` để bridge truy cập MMIO và kiểm tra FIFO định kỳ. Không dùng hai đường cùng lúc. Cả hai dùng chung PTY, PPP Server và firmware ESP32. `set speed` chỉ dành cho PTY. MTU/MRU 1500 có thể đi qua nhiều giao dịch SPI.
 
 ## 3. Giao thức và thanh ghi
 
@@ -65,19 +83,23 @@ Mỗi lần CS thấp có đúng 8192 xung clock, song công, bit cao trước. 
 | Offset | Truy cập | Chức năng theo hướng nhìn từ QNX |
 |---|---|---|
 | 0x000 | R | ID `0x53504931` |
-| 0x004 | R | Bit 0 có RX, bit 1 còn chỗ TX |
+| 0x004 | R | Bit 0 có RX, bit 1 còn chỗ TX, bit 31 cho biết có hỗ trợ IRQ |
 | 0x008 | W | Ghi 1 sau khi đọc xong để nhả khối RX |
 | 0x00c | W | Ghi 1 sau khi ghi đủ 256 word để đưa khối vào TX |
 | 0x010 | R | Số giao dịch sai số xung hoặc dữ liệu tới khi RX đầy |
+| 0x014 | R/W | Cho phép ngắt. Bit 0 cho RX có dữ liệu, bit 1 cho TX còn chỗ. Reset bằng 0 |
 | 0x400–0x7fc | R | Cửa sổ RX, 256 word 32 bit |
 | 0x800–0xbfc | W | Cửa sổ TX, 256 word 32 bit |
 
-Dùng truy cập 32 bit căn hàng, little-endian, ghi đủ bốn byte. Word đầu của khối hợp lệ là `(N << 16) | 0x5053`. Mỗi chiều chỉ có một luồng QNX điều khiển. ESP32 dùng DMA, QNX dùng MMIO và kiểm tra FIFO định kỳ. Không có DMA phía PS trong phiên bản này.
+Dùng truy cập 32 bit căn hàng, little-endian, ghi đủ bốn byte. Word đầu của khối hợp lệ là `(N << 16) | 0x5053`. IRQ giữ mức cao khi điều kiện tương ứng còn đúng và được cho phép. Không có thanh ghi xóa ngắt riêng. Khi xử lý xong, driver cập nhật mask trước khi gọi `InterruptUnmask()`. ESP32 dùng DMA, QNX dùng MMIO. Chưa có DMA phía PS.
 
 ## 4. Kiểm tra và xử lý lỗi
 
+- Nếu driver từ chối ID hoặc thiếu bit 31, kiểm tra địa chỉ và bitstream mới. Nếu không gắn được IRQ, kiểm tra số vector, quyền và xung đột với driver khác. Khi MMIO hoạt động nhưng chế độ IRQ bị treo, quan sát `irq` bằng ILA, kiểm tra kết nối PL → PS và đối chiếu `PL_SPI_IRQ`.
+- Log bridge phải có `SPI-IRQ`. Khi driver dừng, xem `IRQ`, `bad_slots` và `PL_errors` trong log driver. Số ngắt có thể nhỏ hơn số khối vì thao tác đã sẵn sàng hoàn tất ngay.
+
 - Sau khi PL reset và trước khi TX có dữ liệu, RX_READY phải cao và DATA_READY thấp. Nếu không có xung SCLK trong lúc PPP đang kết nối, kiểm tra RX_READY, CS và chọn đúng transport.
-- Nếu TX tăng nhưng RX bằng 0, kiểm tra bộ đếm RX bên QNX, đường MOSI, trạng thái PPP Server, sau đó kiểm tra TX bên QNX, DATA_READY và MISO. Dùng `--spi -v` để xem 32 byte đầu của mỗi lần đọc. Chỉ bật khi gỡ lỗi vì log có thể chứa dữ liệu ứng dụng.
+- Nếu TX tăng nhưng RX bằng 0, kiểm tra bộ đếm RX bên QNX, đường MOSI, trạng thái PPP Server, sau đó kiểm tra TX bên QNX, DATA_READY và MISO. Dùng `--spi-dev -v` với driver hoặc `--spi -v` với MMIO để xem 32 byte đầu của mỗi lần đọc. Chỉ bật khi gỡ lỗi vì log có thể chứa dữ liệu ứng dụng.
 - Nếu `err` hoặc `PL_errors` tăng, hạ SCLK xuống 5 MHz và kiểm tra đủ 8192 xung mỗi lần CS thấp. Nếu `drop` tăng, kiểm tra hàng đợi lwIP và thời gian QNX phục vụ FIFO.
 - Dấu hiệu kết nối thành công gồm `PPP connected!`, `BRIDGE READY` và `Wi-Fi=UP PPP=UP`. Từ QNX chạy `ping 192.168.10.2`, sau đó thử SSH từ PC. Đo bằng file thực trước khi kết luận tốc độ.
 - Để quay về UART, chọn **Legacy UART**, kiểm tra lại baudrate và dây, nạp firmware tương ứng rồi khởi động script với đường dẫn thiết bị UART.
