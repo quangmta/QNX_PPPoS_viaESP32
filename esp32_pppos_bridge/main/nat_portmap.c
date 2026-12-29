@@ -121,9 +121,12 @@ esp_err_t nat_portmap_apply(struct netif *ppp_netif, uint32_t wifi_ip_nbo,
     add_tcp_forward(wifi_ip_nbo, extra_ext_port,
                     kr260_ip_nbo, (uint16_t)CONFIG_BRIDGE_FWD_EXTRA_INT_PORT, "EXTRA");
 #endif
+    /* Keep working mappings (especially SSH) but don't announce a complete
+     * bridge if lwIP rejected a rule. */
+    bool complete = s_installed_port_count == (has_extra ? 3U : 2U);
     UNLOCK_TCPIP_CORE();
 
-    return ESP_OK;
+    return complete ? ESP_OK : ESP_FAIL;
 #else
     (void)ppp_netif;
     (void)wifi_ip_nbo;

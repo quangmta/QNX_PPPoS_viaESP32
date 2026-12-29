@@ -44,6 +44,10 @@ static void update_forwarding_locked(void)
         ESP_LOGI(TAG, "  SSH : ssh -p %d qnxuser@%s", CONFIG_BRIDGE_FWD_SSH_EXT_PORT, wifi_str);
         ESP_LOGI(TAG, "  SCP : scp -P %d <file> qnxuser@%s:/tmp/", CONFIG_BRIDGE_FWD_SSH_EXT_PORT, wifi_str);
         ESP_LOGI(TAG, "  HTTP: http://%s:%d/", wifi_str, CONFIG_BRIDGE_FWD_HTTP_EXT_PORT);
+#if CONFIG_BRIDGE_FWD_ENABLE_EXTRA_PORT
+        ESP_LOGI(TAG, "  TCP : %s:%d -> %s:%d", wifi_str, CONFIG_BRIDGE_FWD_EXTRA_EXT_PORT,
+                 kr_str, CONFIG_BRIDGE_FWD_EXTRA_INT_PORT);
+#endif
 #else
         ESP_LOGI(TAG, "=== BRIDGE READY (IP Routing) ===");
         ESP_LOGI(TAG, "  Add route on PC toward %s via %s", kr_str, wifi_str);
@@ -80,21 +84,29 @@ static void status_monitor_task(void *arg)
     pppos_status_t st;
     uint32_t prev_rx = 0;
     uint32_t prev_tx = 0;
+    TickType_t last = xTaskGetTickCount();
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(10000));
         pppos_bridge_get_status(&st);
+        TickType_t now = xTaskGetTickCount();
+        TickType_t elapsed = now - last;
+        last = now;
+        if (!elapsed) continue;
 
         uint32_t rx_delta = st.rx_bytes - prev_rx;
         uint32_t tx_delta = st.tx_bytes - prev_tx;
         prev_rx = st.rx_bytes;
         prev_tx = st.tx_bytes;
 
-        ESP_LOGI(TAG, "Status: Wi-Fi=%s PPP=%s | UART RX=%lu B (+%lu B/10s) TX=%lu B (+%lu B/10s)",
+        ESP_LOGI(TAG, "Status: Wi-Fi=%s PPP=%s | UART RX=%lu B (%lu B/s) TX=%lu B (%lu B/s)"
+                      " | totals: RX_overflow=%lu RX_full=%lu RX_drop=%lu B TX_drop=%lu B",
                  s_wifi_ready ? "UP" : "DOWN",
                  st.connected ? "UP" : "DOWN",
-                 (unsigned long)st.rx_bytes, (unsigned long)rx_delta,
-                 (unsigned long)st.tx_bytes, (unsigned long)tx_delta);
+                 (unsigned long)st.rx_bytes, (unsigned long)((uint64_t)rx_delta * configTICK_RATE_HZ / elapsed),
+                 (unsigned long)st.tx_bytes, (unsigned long)((uint64_t)tx_delta * configTICK_RATE_HZ / elapsed),
+                 (unsigned long)st.rx_overflows, (unsigned long)st.rx_ring_full,
+                 (unsigned long)st.rx_drop_bytes, (unsigned long)st.tx_drop_bytes);
     }
 }
 

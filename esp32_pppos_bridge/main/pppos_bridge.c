@@ -23,7 +23,7 @@ static const char *TAG = "pppos_bridge";
 #define PPP_EVT_DOWN       BIT1
 #define PPP_EVT_RECONNECT  BIT2
 
-#define UART_EVT_QUEUE_LEN 20
+#define UART_EVT_QUEUE_LEN 32
 #define UART_RX_CHUNK_SIZE 512
 #define UART_TX_CHUNK_SIZE 512
 
@@ -42,6 +42,7 @@ static volatile uint32_t s_netmask_nbo = 0;
 static volatile uint32_t s_rx_bytes = 0;
 static volatile uint32_t s_tx_bytes = 0;
 static volatile uint32_t s_rx_overflows = 0;
+static volatile uint32_t s_rx_ring_full = 0;
 static volatile uint32_t s_rx_drop_bytes = 0;
 static volatile uint32_t s_tx_drop_bytes = 0;
 
@@ -62,6 +63,12 @@ static u32_t pppos_output_cb(ppp_pcb *pcb, u8_t *data, u32_t len, void *ctx)
         return 0;
     }
 
+    /* The TCP/IP task is the only writer. Avoid queuing a partial lwIP
+     * output chunk on overload: lwIP treats a short write as a failed frame. */
+    if (xStreamBufferSpacesAvailable(s_tx_stream) < (size_t)len) {
+        s_tx_drop_bytes += len;
+        return 0;
+    }
     size_t sent = xStreamBufferSend(s_tx_stream, data, (size_t)len, 0);
     if (sent < (size_t)len) {
         s_tx_drop_bytes += (uint32_t)((size_t)len - sent);
@@ -137,8 +144,10 @@ static void ppp_uart_tx_task(void *arg)
     uint8_t tx_buf[UART_TX_CHUNK_SIZE];
     const uart_port_t uart_num = (uart_port_t)CONFIG_BRIDGE_UART_PORT_NUM;
     uint32_t last_tx_drops = 0;
+    TickType_t last_drop_log = 0;
 
-    ESP_LOGI(TAG, "UART TX task started (stream_buf=%d B)", CONFIG_BRIDGE_UART_TX_BUF_SIZE);
+    ESP_LOGI(TAG, "UART TX task started (PPP queue=%d B, driver=%d B)",
+             CONFIG_BRIDGE_PPP_TX_STREAM_SIZE, CONFIG_BRIDGE_UART_TX_BUF_SIZE);
 
     while (1) {
         size_t n = xStreamBufferReceive(s_tx_stream, tx_buf, sizeof(tx_buf), pdMS_TO_TICKS(1000));
@@ -146,7 +155,7 @@ static void ppp_uart_tx_task(void *arg)
             size_t off = 0;
             while (off < n) {
                 int written = uart_write_bytes(uart_num, (const char *)(tx_buf + off), n - off);
-                if (written < 0) {
+                if (written <= 0) {
                     ESP_LOGE(TAG, "uart_write_bytes failed (%d)", written);
                     break;
                 }
@@ -156,10 +165,12 @@ static void ppp_uart_tx_task(void *arg)
         }
 
         uint32_t drops = s_tx_drop_bytes;
-        if (drops != last_tx_drops) {
+        TickType_t now = xTaskGetTickCount();
+        if (drops != last_tx_drops && now - last_drop_log >= pdMS_TO_TICKS(1000)) {
             ESP_LOGW(TAG, "TX stream buffer full: dropped +%lu B (total=%lu B)",
                      (unsigned long)(drops - last_tx_drops), (unsigned long)drops);
             last_tx_drops = drops;
+            last_drop_log = now;
         }
     }
 }
@@ -186,27 +197,34 @@ static void ppp_uart_rx_task(void *arg)
              hw_flow_ctrl);
 
     while (1) {
-        if (xQueueReceive(s_uart_evt_queue, &evt, portMAX_DELAY) != pdTRUE) {
-            continue;
+        /* Recover even if the ISR could not post its last DATA event. */
+        if (xQueueReceive(s_uart_evt_queue, &evt, pdMS_TO_TICKS(20)) != pdTRUE) {
+            evt.type = UART_DATA;
         }
 
         switch (evt.type) {
+        case UART_FIFO_OVF:
+        case UART_BUFFER_FULL:
         case UART_DATA: {
-            size_t avail = 0;
-            if (uart_get_buffered_data_len(uart_num, &avail) != ESP_OK) {
-                break;
-            }
-            while (avail > 0) {
-                size_t to_read = (avail > sizeof(rx_buf)) ? sizeof(rx_buf) : avail;
-                int len = uart_read_bytes(uart_num, rx_buf, to_read, 0);
+            /* The ISR resets the hardware FIFO on overrun. Preserve bytes
+             * already in the driver ring. Reading also releases its RX stash
+             * and re-enables interrupts after UART_BUFFER_FULL. */
+            if (evt.type == UART_FIFO_OVF) s_rx_overflows++;
+            if (evt.type == UART_BUFFER_FULL) s_rx_ring_full++;
+            for (;;) {
+                int len = uart_read_bytes(uart_num, rx_buf, sizeof(rx_buf), 0);
                 if (len <= 0) {
                     break;
                 }
                 s_rx_bytes += (uint32_t)len;
-                avail = (avail > (size_t)len) ? (avail - (size_t)len) : 0;
 
                 if (s_ppp_started && s_ppp != NULL) {
                     err_t err = pppos_input_tcpip(s_ppp, rx_buf, len);
+                    if (err == ERR_MEM) {
+                        /* lwIP did not accept this chunk. Retry once in order. */
+                        vTaskDelay(1);
+                        err = pppos_input_tcpip(s_ppp, rx_buf, len);
+                    }
                     if (err != ERR_OK) {
                         s_rx_drop_bytes += (uint32_t)len;
                         TickType_t now = xTaskGetTickCount();
@@ -221,23 +239,10 @@ static void ppp_uart_rx_task(void *arg)
                         }
                     }
                 }
+                if ((size_t)len < sizeof(rx_buf)) break;
             }
             break;
         }
-        case UART_FIFO_OVF:
-            s_rx_overflows++;
-            ESP_LOGW(TAG, "UART hardware FIFO overflow (count=%lu), flushing RX",
-                     (unsigned long)s_rx_overflows);
-            uart_flush_input(uart_num);
-            xQueueReset(s_uart_evt_queue);
-            break;
-        case UART_BUFFER_FULL:
-            s_rx_overflows++;
-            ESP_LOGW(TAG, "UART RX ring buffer full (count=%lu), flushing RX",
-                     (unsigned long)s_rx_overflows);
-            uart_flush_input(uart_num);
-            xQueueReset(s_uart_evt_queue);
-            break;
         case UART_PARITY_ERR:
             ESP_LOGW(TAG, "UART parity error");
             break;
@@ -325,6 +330,10 @@ static esp_err_t init_uart(void)
         &s_uart_evt_queue,
         0));
     ESP_ERROR_CHECK(uart_param_config(uart_num, &uart_cfg));
+    /* Leave 48 bytes of ISR headroom on the ESP32's 128-byte FIFO.
+     * Deliver the last bytes of short ACKs after two idle symbols. */
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(uart_num, 80));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(uart_num, 2));
 
 #if CONFIG_BRIDGE_UART_HW_FLOWCTRL
     ESP_ERROR_CHECK(uart_set_pin(
@@ -358,7 +367,7 @@ esp_err_t pppos_bridge_start(pppos_link_cb_t cb)
         return ESP_ERR_NO_MEM;
     }
 
-    s_tx_stream = xStreamBufferCreate(CONFIG_BRIDGE_UART_TX_BUF_SIZE, 1);
+    s_tx_stream = xStreamBufferCreate(CONFIG_BRIDGE_PPP_TX_STREAM_SIZE, 1);
     if (s_tx_stream == NULL) {
         return ESP_ERR_NO_MEM;
     }
@@ -389,7 +398,9 @@ esp_err_t pppos_bridge_start(pppos_link_cb_t cb)
      */
 
     /* Create TX and control tasks before RX task; RX also gates on s_ppp_started */
-    if (xTaskCreate(ppp_uart_tx_task, "ppp_uart_tx", 4096, NULL, 12, NULL) != pdPASS ||
+    /* Drain into the driver's TX ring even during a sustained TCP/IP burst.
+     * Only the UART task can block on the serial driver. */
+    if (xTaskCreate(ppp_uart_tx_task, "ppp_uart_tx", 4096, NULL, 19, NULL) != pdPASS ||
         xTaskCreate(ppp_ctrl_task, "ppp_ctrl", 4096, NULL, 11, NULL) != pdPASS ||
         xTaskCreate(ppp_uart_rx_task, "ppp_uart_rx", 4096, NULL, 12, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create PPPoS FreeRTOS tasks");
@@ -410,6 +421,10 @@ void pppos_bridge_get_status(pppos_status_t *out)
     out->netmask_nbo = s_netmask_nbo;
     out->rx_bytes = s_rx_bytes;
     out->tx_bytes = s_tx_bytes;
+    out->rx_overflows = s_rx_overflows;
+    out->rx_ring_full = s_rx_ring_full;
+    out->rx_drop_bytes = s_rx_drop_bytes;
+    out->tx_drop_bytes = s_tx_drop_bytes;
 }
 
 struct netif *pppos_bridge_get_netif(void)

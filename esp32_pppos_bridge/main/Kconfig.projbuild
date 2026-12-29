@@ -72,10 +72,10 @@ menu "QNX PPPoS Bridge Configuration"
 
         config BRIDGE_UART_BAUDRATE
             int "UART Baudrate"
-            default 115200
+            default 921600
             help
-                Start with 115200 for bring-up, then raise to 460800/921600/2000000
-                once your PL UART IP core and cabling are verified stable.
+                Match the PL UART baudrate. For initial bring-up with a small
+                FIFO, use 115200 on both ends.
 
         config BRIDGE_UART_HW_FLOWCTRL
             bool "Enable RTS/CTS Hardware Flow Control"
@@ -97,12 +97,20 @@ menu "QNX PPPoS Bridge Configuration"
         config BRIDGE_UART_RX_BUF_SIZE
             int "UART RX Ring Buffer Size (bytes)"
             range 1024 32768
-            default 4096
+            default 8192
 
         config BRIDGE_UART_TX_BUF_SIZE
             int "UART TX Ring Buffer Size (bytes)"
             range 1024 32768
-            default 4096
+            default 8192
+
+        config BRIDGE_PPP_TX_STREAM_SIZE
+            int "PPP output queue before UART (bytes)"
+            range 2048 32768
+            default 16384
+            help
+                Absorb short Wi-Fi bursts without blocking the lwIP task.
+                Larger queues also increase latency when the UART is saturated.
     endmenu
 
     menu "PPPoS & Forwarding Settings"
@@ -156,7 +164,7 @@ menu "QNX PPPoS Bridge Configuration"
 
         config BRIDGE_FWD_ENABLE_EXTRA_PORT
             bool "Enable Extra TCP Port Forward (e.g., 8080 or 443)"
-            default n
+            default y if BRIDGE_WIFI_MODE_AP
             depends on BRIDGE_FWD_MODE_PORTMAP
 
         config BRIDGE_FWD_EXTRA_EXT_PORT

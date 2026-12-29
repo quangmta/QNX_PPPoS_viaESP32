@@ -36,6 +36,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ppp_trace.h"
+
 #ifdef __QNXNTO__
 #include <sys/pathmgr.h>
 #endif
@@ -44,6 +46,16 @@
 #define IO_BUF_SIZE          1024
 #define ZERO_READ_SLEEP_NS   1000000L /* 1 ms backoff if custom read() returns 0 */
 
+/* Workers append under stats_lock. Main swaps batches before printing so
+ * logging cannot hold up a UART read while stderr is blocked. */
+typedef struct {
+    uint8_t data[32768];
+    struct { size_t len; bool rx; } reads[256];
+    size_t count, used, dropped;
+} trace_batch_t;
+
+static trace_batch_t batches[2];
+
 typedef struct {
     int uart_fd;
     int pty_fd;
@@ -51,6 +63,8 @@ typedef struct {
     const char *symlink_path;
     bool using_procmgr_symlink;
     bool verbose_hex;
+    trace_batch_t *capture;
+    ppp_trace_t rx_trace, tx_trace;
     size_t uart_chunk;
     int stats_interval_sec;
     volatile sig_atomic_t running;
@@ -90,19 +104,41 @@ static void sleep_brief(long nsec)
     nanosleep(&ts, NULL);
 }
 
-static void dump_hex(const char *dir, const uint8_t *buf, ssize_t len)
+static void capture_read_locked(bridge_ctx_t *ctx, bool rx, const uint8_t *buf, size_t len)
 {
-    ssize_t show = (len > 64) ? 64 : len;
-    flockfile(stderr);
-    fprintf(stderr, "[%s %zd B]", dir, len);
-    for (ssize_t i = 0; i < show; i++) {
-        fprintf(stderr, " %02x", buf[i]);
+    trace_batch_t *b = ctx->capture;
+    if (b->dropped || b->count == sizeof(b->reads) / sizeof(b->reads[0]) ||
+        len > sizeof(b->data) - b->used) {
+        b->dropped++;
+        return;
     }
-    if (len > show) {
-        fprintf(stderr, " ...");
+    b->reads[b->count].rx = rx;
+    b->reads[b->count++].len = len;
+    memcpy(b->data + b->used, buf, len);
+    b->used += len;
+}
+
+static void flush_trace(bridge_ctx_t *ctx)
+{
+    pthread_mutex_lock(&ctx->stats_lock);
+    trace_batch_t *b = ctx->capture;
+    ctx->capture = (b == &batches[0]) ? &batches[1] : &batches[0];
+    pthread_mutex_unlock(&ctx->stats_lock);
+
+    size_t offset = 0;
+    for (size_t i = 0; i < b->count; ++i) {
+        bool rx = b->reads[i].rx;
+        trace_read(stderr, rx ? "UART->PTY" : "PTY->UART",
+                   rx ? &ctx->rx_trace : &ctx->tx_trace,
+                   b->data + offset, b->reads[i].len);
+        offset += b->reads[i].len;
     }
-    fprintf(stderr, "\n");
-    funlockfile(stderr);
+    if (b->dropped) {
+        fprintf(stderr, "[trace] skipped %zu reads in log only, resync at next PPP flag\n",
+                b->dropped);
+        ctx->rx_trace = ctx->tx_trace = (ppp_trace_t){0};
+    }
+    b->count = b->used = b->dropped = 0;
 }
 
 static int write_all(bridge_ctx_t *ctx, int fd, const uint8_t *buf, size_t len)
@@ -158,7 +194,10 @@ static void *uart_to_pty_thread(void *arg)
         ssize_t n = read(ctx->uart_fd, buf, ctx->uart_chunk);
         const int err = errno;
         pthread_mutex_lock(&ctx->stats_lock);
-        if (n > 0 && (size_t)n <= ctx->uart_chunk) ctx->uart_rx_bytes += (uint64_t)n;
+        if (n > 0 && (size_t)n <= ctx->uart_chunk) {
+            ctx->uart_rx_bytes += (uint64_t)n;
+            if (ctx->verbose_hex) capture_read_locked(ctx, true, buf, (size_t)n);
+        }
         if (n == 0 || (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)))
             ctx->uart_empty_reads++;
         pthread_mutex_unlock(&ctx->stats_lock);
@@ -168,9 +207,6 @@ static void *uart_to_pty_thread(void *arg)
             break;
         }
         if (n > 0) {
-            if (ctx->verbose_hex) {
-                dump_hex("UART->PTY", buf, n);
-            }
             if (write_all(ctx, ctx->pty_fd, buf, (size_t)n) != 0) {
                 if (!ctx->running) {
                     break;
@@ -219,7 +255,9 @@ static void *pty_to_uart_thread(void *arg)
         ssize_t n = read(ctx->pty_fd, buf, sizeof(buf));
         if (n > 0) {
             if (ctx->verbose_hex) {
-                dump_hex("PTY->UART", buf, n);
+                pthread_mutex_lock(&ctx->stats_lock);
+                capture_read_locked(ctx, false, buf, (size_t)n);
+                pthread_mutex_unlock(&ctx->stats_lock);
             }
             if (write_all(ctx, ctx->uart_fd, buf, (size_t)n) != 0) {
                 if (!ctx->running) {
@@ -379,7 +417,7 @@ static void usage(const char *prog)
             "  -l <symlink_path>  Symlink pointing to PTY slave (default: %s)\n"
             "  -s <stats_sec>     Print byte counters every N seconds (default: 0=exit only)\n"
             "  -b <bytes>         Max UART read/write size (1..1024, default 1024)\n"
-            "  -v                 Verbose hex dump of first 64 bytes per read\n"
+            "  -v                 Deferred hex (64 B/read) and PPP frame/FCS diagnostics\n"
             "  -h                 Show this help\n",
             prog, DEFAULT_SYMLINK_PATH);
 }
@@ -422,6 +460,7 @@ int main(int argc, char *argv[])
             break;
         case 'v':
             ctx.verbose_hex = true;
+            ctx.capture = &batches[0];
             break;
         case 'h':
         default:
@@ -537,7 +576,14 @@ int main(int argc, char *argv[])
 
     int elapsed = 0;
     while (ctx.running) {
-        sleep(1);
+        if (ctx.verbose_hex) {
+            for (int i = 0; i < 20 && ctx.running; ++i) {
+                sleep_brief(50000000L);
+                flush_trace(&ctx);
+            }
+        } else {
+            sleep(1);
+        }
         if (ctx.stats_interval_sec > 0) {
             elapsed++;
             if (elapsed >= ctx.stats_interval_sec) {
@@ -570,6 +616,7 @@ int main(int argc, char *argv[])
     close(ctx.uart_fd);
     close(ctx.pty_fd);
 
+    if (ctx.verbose_hex) flush_trace(&ctx);
     print_stats(&ctx);
     if (ctx.rx_done && ctx.tx_done) {
         pthread_mutex_destroy(&ctx.stats_lock);

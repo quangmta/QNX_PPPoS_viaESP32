@@ -23,12 +23,12 @@ LINUX_TARGET := uart_pty_bridge.linux
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
+$(TARGET): $(SRC) ppp_trace.h
 	$(QCC) $(QCFLAGS) -o $@ $< $(QLDFLAGS)
 
 linux: $(LINUX_TARGET)
 
-$(LINUX_TARGET): $(SRC)
+$(LINUX_TARGET): $(SRC) ppp_trace.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 clean:

@@ -14,7 +14,7 @@ Dự án triển khai **Phương án 1 (UART + PPPoS chuẩn)**, thiết kế t�
 | ssh / scp /   |   AP : 192.168.4.x      | Wi-Fi AP (hoặc STA)|  8N1, 115200..3Mbps   | PL UART IP (/dev/pl_uart0)   |
 | web browser   |   STA: LAN của router   | lwIP PPPoS CLIENT  |  (khuyên dùng RTS/CTS)|   ↕ read()/write() (2 thread)|
 +---------------+                         | NAPT + Port Forward|                       | uart_pty_bridge (/dev/ppp_uart)|
-                                          | (22->22, 80->80)   |                       |   ↕                          |
+                                          | TCP 22, 80, 8080   |                       |   ↕                          |
                                           +--------------------+                       | `ppp` SERVER <-> /dev/tun    |
                                             IP PPP: 192.168.10.2                       | io-sock + sshd + web server  |
                                                                                        +------------------------------+
@@ -81,9 +81,9 @@ Các tùy chọn quan trọng trong `menuconfig`:
 - **Wi-Fi Mode**:
   - `SoftAP` (mặc định): SSID `KR260-QNX-PPP`, pass `qnxkr260`, IP ESP32 là `192.168.4.1`.
   - `Station`: nhập SSID/pass router để PC vừa có Internet vừa SSH được KR260.
-- **UART**: Port (`2` hoặc `1`), chân TX/RX, baudrate (bắt đầu bằng `115200`), bật RTS/CTS nếu có nối dây.
+- **UART** mặc định dùng UART2, TX GPIO17, RX GPIO16, 921600 baud, bộ đệm RX/TX 8192 byte. Đặt cùng tốc độ ở IP PL và chỉ bật RTS/CTS khi đã nối dây và cấu hình cả hai đầu.
 - **Forwarding Mode**:
-  - `NAPT Port Forwarding` (mặc định): forward TCP `22 → 22` (SSH/SCP) và `80 → 80` (HTTP) từ IP Wi-Fi của ESP32 sang `192.168.10.1` — **PC không cần thêm static route**.
+  - `NAPT Port Forwarding` mặc định chuyển TCP `22 → 22` (SSH/SCP) và `80 → 80` (HTTP) từ IP Wi-Fi của ESP32 sang `192.168.10.1`. SoftAP còn bật `8080 → 8080` cho ứng dụng web. Trong chế độ STA, bật cổng phụ trong menuconfig nếu cần.
   - `Pure IP Routing`: chỉ bật `CONFIG_LWIP_IP_FORWARD`, cần thêm route trên PC tới `192.168.10.0/24`.
 
 ---
@@ -134,6 +134,23 @@ Thêm `-v` nếu muốn in hex byte qua UART để gỡ lỗi bắt tay LCP/IPCP
 /opt/pppos/start_pppos.sh /dev/pl_uart0 -v
 ```
 
+Với `-v`, mỗi dòng `[UART->PTY ... B]` ứng với một lần đọc UART. Bridge chuyển
+ngay dữ liệu sang PTY. Luồng chính ghi tối đa 64 byte hex mỗi lần đọc và
+kiểm tra FCS-16 trên toàn bộ bản sao theo từng chiều khi gặp cờ `7e` tiếp theo.
+
+- `[PPP UART->PTY] LCP code=02 id=01 decoded=26 min=26 FCS=OK` cho biết
+  Configure-Ack có FCS hợp lệ, kể cả khi dữ liệu đến qua nhiều lần đọc.
+- `decoded=14 min=26 FCS=BAD TRUNCATED` cho biết thiếu ít nhất 12 byte
+  sau giải escape, tính cả FCS và bỏ hai cờ. `FCS=ABORT` báo `7d` ngay trước cờ.
+- `[trace] skipped` báo tràn bộ đệm log. Bộ kiểm tra đồng bộ lại từ cờ kế tiếp.
+  Dòng này không cho biết FIFO UART có tràn hay không.
+
+Nếu liên tục gặp `TRUNCATED`, thử chạy không có `-v`, giữ nguyên baud và
+so sánh kết quả bắt tay. Kiểm tra bộ đếm overrun và số byte còn trong FIFO
+RX ngay sau bản tin. Nếu còn dữ liệu dưới ngưỡng ngắt, kiểm tra ngắt RX
+timeout và cách driver đọc hết FIFO. Tốc độ UART thực do IP PL và ESP32
+thiết lập, thay `set speed` trên PTY không đổi tốc độ đường truyền.
+
 Kiểm tra trạng thái dịch vụ và ping ESP32:
 
 ```sh
@@ -168,19 +185,58 @@ scp qnxuser@192.168.4.1:/tmp/output.log ./
 # Mở trình duyệt tới: http://192.168.4.1/
 ```
 
+### Web trên cổng 8080
+
+Sau khi PPP UP, kiểm tra log ESP32 có dòng
+`Port map [EXTRA]: 192.168.4.1:8080 -> 192.168.10.1:8080 (TCP)`.
+Nếu dùng `sdkconfig` cũ, vào `idf.py menuconfig` → `QNX PPPoS Bridge Configuration`
+→ `PPPoS & Forwarding Settings`, bật `Enable Extra TCP Port Forward`, đặt
+cả hai cổng phụ bằng `8080`, build và nạp lại.
+
+Trên KR260, vào thư mục chỉ chứa các tệp muốn chia sẻ rồi chạy lệnh sau.
+
+```sh
+python -m http.server 8080 --bind 192.168.10.1
+```
+
+Từ PowerShell trên laptop đã kết nối SoftAP, chạy
+`curl.exe --noproxy "*" -v http://192.168.4.1:8080/`.
+Ứng dụng chỉ lắng nghe trên `127.0.0.1` sẽ không nhận được kết nối qua PPP.
+Có thể thử ngay qua SSH trước khi nạp firmware bằng
+`ssh -N -L 127.0.0.1:18080:192.168.10.1:8080 qnxuser@192.168.4.1`
+nếu sshd cho phép chuyển tiếp, rồi mở `http://127.0.0.1:18080/`.
+
 ---
 
-## 5. Nâng tốc độ sau khi đã chạy ổn ở `115200`
+## 5. Đo và tối ưu SCP
 
-1. Chỉnh baudrate của IP core PL UART (và đảm bảo FIFO RX sâu ≥ 1024 byte, tốt nhất bật RTS/CTS).
-2. Cập nhật `CONFIG_BRIDGE_UART_BAUDRATE` (và `CONFIG_BRIDGE_UART_HW_FLOWCTRL` nếu có dây RTS/CTS) trong `menuconfig` của ESP32 → build & nạp lại.
-3. Trong `/etc/ppp/ppp.conf`, cập nhật `set ctsrts on` (nếu có RTS/CTS) và có thể nâng `set mru 1000` / `set mtu 1000` (hoặc `1500`).
-4. Khởi động lại `start_pppos.sh`.
+Để so sánh trước và sau khi cập nhật, trên laptop chạy từ thư mục gốc dự án
+với Python 3 và OpenSSH. Thay `qnxuser` bằng tài khoản đang dùng.
 
-| Baudrate | Tốc độ thực tế ước lượng | Tải SCP 1 MB |
-| :--- | :--- | :--- |
-| `115200 bps` | ~10–11 KB/s (`accmap=0`) | ~95–110 s |
-| `921600 bps` | ~75–85 KB/s | ~12–14 s |
-| `2000000 bps` | ~160–185 KB/s | ~5–6 s |
+```powershell
+python tools/bench_scp.py qnxuser@192.168.4.1
+```
+
+Công cụ tạo file ngẫu nhiên 2 MiB, tải lên `/tmp` trên KR260, tải ngược lại,
+so sánh từng byte và gọi SSH xóa file thử. Có thể cần nhập mật khẩu 3 lần.
+Nếu không có SFTP, thêm `-O`. Khi không lấy được thời gian từ OpenSSH, kết quả
+có ghi chú thời gian đo bao gồm đăng nhập. Luôn dùng cùng chế độ khi so sánh.
+
+1. Giữ FIFO PL 8192 byte và 921600 baud ở cả hai đầu. Kiểm tra cấu hình UART trong `menuconfig` khi dùng lại `sdkconfig` cũ.
+2. Trong profile `esp32` của `/etc/ppp/ppp.conf` trên QNX, đặt `set mru 1500`, `set mtu 1500` và giữ `set accmap 0`. Chỉ sửa các dòng liên quan nếu thiết bị có route riêng. Script kiểm tra tệp `PPP_CONF` nhưng không tự cài tệp đó vào `/etc/ppp`.
+3. Từ console QNX, khởi động lại PPP bằng `./stop_pppos.sh` rồi `./start_pppos.sh /dev/fifo_uart`. Bỏ `-v` và `-b 1` khi đo. Kiểm tra MTU trên cả `ifconfig tun0` và log `PPP connected!` của ESP32.
+4. Dùng cùng một file vài MiB và cùng đích lưu, đo riêng hai chiều với `scp -o Compression=no`. So sánh tốc độ ổn định trong ít nhất 10 giây. Trên ESP32, TX là chiều laptop → QNX, RX là chiều QNX → laptop. Kiểm tra `TX_drop`, `RX_drop`, `RX_overflow` có tăng trong lúc truyền không.
+5. Nếu `TX_drop` tăng, thử lại với `--limit 600` để kiểm tra ảnh hưởng của các đợt gửi dồn. Tùy chọn này giới hạn SCP ở 600 Kbit/s. Chỉ giữ giới hạn nếu tốc độ thực đo tốt hơn. Nếu `RX_full` tăng, bộ đệm phần mềm từng đầy. `RX_overflow` báo tràn FIFO phần cứng ESP32. Theo dõi riêng bộ đếm overrun của PL cho chiều ngược lại.
+
+Hàng đợi `CONFIG_BRIDGE_PPP_TX_STREAM_SIZE` trên ESP32 mặc định là 16 KiB,
+tách khỏi bộ đệm UART TX 8 KiB. Hàng đợi giúp hấp thụ các đợt Wi-Fi gửi dồn
+nhưng có thể tăng độ trễ SSH khi truyền file lớn. `set speed` và `set ctsrts`
+trên PTY không cấu hình UART vật lý.
+
+| Baudrate | Trần UART 8N1 mỗi chiều, trước PPP/TCP/SSH |
+| :--- | :--- |
+| `921600` | 90 KiB/s |
+| `1500000` | 146,5 KiB/s |
+| `2000000` | 195,3 KiB/s |
 
 *(Xem thêm cách xử lý sự cố tại [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).)*

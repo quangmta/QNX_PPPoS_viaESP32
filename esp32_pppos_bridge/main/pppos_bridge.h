@@ -16,6 +16,10 @@ typedef struct {
     uint32_t netmask_nbo;
     uint32_t rx_bytes;
     uint32_t tx_bytes;
+    uint32_t rx_overflows;
+    uint32_t rx_ring_full;
+    uint32_t rx_drop_bytes;
+    uint32_t tx_drop_bytes;
 } pppos_status_t;
 
 /**
