@@ -2,7 +2,7 @@
 # Start uart_pty_bridge + QNX 8.0 `ppp` (server mode) for ESP32 PPPoS link.
 #
 # Usage:
-#   ./start_pppos.sh [/dev/fifo_uart] [-v]
+#   ./start_pppos.sh [/dev/fifo_uart] [-b bytes] [-v]
 #
 # Environment overrides:
 #   SYMLINK_PATH=/dev/ppp_uart
@@ -11,16 +11,10 @@
 
 set -eu
 
-if [ $# -ge 1 ]; then
+UART_DEV=/dev/fifo_uart
+if [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ]; then
     UART_DEV="$1"
-    shift || true
-else
-    UART_DEV="/dev/fifo_uart"
-fi
-
-EXTRA_ARGS=""
-if [ $# -gt 0 ]; then
-    EXTRA_ARGS="$*"
+    shift
 fi
 
 SYMLINK_PATH="${SYMLINK_PATH:-/dev/ppp_uart}"
@@ -106,8 +100,7 @@ fi
 mkdir -p /var/run
 
 echo "[1/3] Starting uart_pty_bridge: $UART_DEV <-> $SYMLINK_PATH ..."
-# shellcheck disable=SC2086
-"$BRIDGE_BIN" -u "$UART_DEV" -l "$SYMLINK_PATH" -s 10 $EXTRA_ARGS >"$BRIDGE_LOG" 2>&1 &
+"$BRIDGE_BIN" -u "$UART_DEV" -l "$SYMLINK_PATH" -s 10 "$@" >"$BRIDGE_LOG" 2>&1 &
 BRIDGE_PID=$!
 echo "$BRIDGE_PID" > "$BRIDGE_PID_FILE"
 

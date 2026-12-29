@@ -8,7 +8,10 @@
    ./start_pppos.sh /dev/pl_uart0 -v
    tail -f /tmp/uart_pty_bridge.log
    ```
-   - Phải thấy cả `[PTY->UART ...]` và `[UART->PTY ...]` chứa cờ khung PPP **`7e`** (ví dụ `7e ff 03 c0 21 ...` là gói LCP).
+   - Mỗi dòng hex tương ứng một lần đọc, tối đa 64 byte được in ra. Một khung có thể trải trên nhiều dòng. Ví dụ, `7e ff 7d 23 c0 21` bắt đầu một khung LCP. Hai Configure-Request có thể dùng ID khác nhau.
+   - `[PTY->UART]` được in **trước** khi gọi `write()`. Nếu có lỗi, xem `ret`, `errno`, `request` và `accepted`. Ví dụ `accepted=19/45` nghĩa là các lần ghi trước đó đã báo nhận 19 byte trong khối 45 byte. Không thể suy ra số byte thực sự trên dây chỉ từ giá trị trả về.
+   - Nếu nghi driver chờ đủ 1024 byte hoặc chỉ chấp nhận khối nhỏ, thử tạm `./start_pppos.sh /dev/fifo_uart -b 1 -v` sau khi dừng phiên PPP cũ. Cờ `-b` giới hạn cả đọc và ghi UART. Nếu chạy được, tăng dần lên 8, 16, 32 và so sánh log. Bỏ `-b 1 -v` sau khi chẩn đoán để giảm tải.
+   - Nếu `reads=1 empty=0` giữ nguyên và RX bằng 0, lần đọc đầu có thể đang bị chặn. Nếu `empty` tăng, driver đang trả về 0 hoặc EAGAIN. `stalls` đếm các lần ghi UART trả về 0 hoặc EAGAIN. Bộ đếm RX/TX tính số byte mà UART báo đọc/ghi được, kể cả khi chỉ xử lý được một phần khối.
    - Nếu chỉ có `PTY->UART` mà **không có** `UART->PTY`: kiểm tra lại chân chéo TX/RX, chung GND, mức áp 3.3V, và log ESP32 (`idf.py monitor`).
    - Nếu byte nhận được bị **rác** (không phải `7e ... 7e`): sai baudrate giữa PL UART và `CONFIG_BRIDGE_UART_BAUDRATE` (hoặc clock FPGA cấp cho baud generator chưa khớp).
 

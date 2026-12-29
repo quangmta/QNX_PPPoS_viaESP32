@@ -51,6 +51,7 @@ typedef struct {
     const char *symlink_path;
     bool using_procmgr_symlink;
     bool verbose_hex;
+    size_t uart_chunk;
     int stats_interval_sec;
     volatile sig_atomic_t running;
     volatile sig_atomic_t rx_done;
@@ -59,6 +60,10 @@ typedef struct {
     uint64_t uart_tx_bytes;
     uint64_t uart_rx_errs;
     uint64_t uart_tx_errs;
+    uint64_t uart_read_calls;
+    uint64_t uart_empty_reads;
+    uint64_t uart_write_calls;
+    uint64_t uart_write_stalls;
     pthread_mutex_t stats_lock;
 } bridge_ctx_t;
 
@@ -87,7 +92,7 @@ static void sleep_brief(long nsec)
 
 static void dump_hex(const char *dir, const uint8_t *buf, ssize_t len)
 {
-    ssize_t show = (len > 32) ? 32 : len;
+    ssize_t show = (len > 64) ? 64 : len;
     flockfile(stderr);
     fprintf(stderr, "[%s %zd B]", dir, len);
     for (ssize_t i = 0; i < show; i++) {
@@ -100,24 +105,39 @@ static void dump_hex(const char *dir, const uint8_t *buf, ssize_t len)
     funlockfile(stderr);
 }
 
-static int write_all(int fd, const uint8_t *buf, size_t len, volatile sig_atomic_t *running)
+static int write_all(bridge_ctx_t *ctx, int fd, const uint8_t *buf, size_t len)
 {
+    const bool uart = fd == ctx->uart_fd;
     size_t offset = 0;
-    while (offset < len && *running) {
-        ssize_t n = write(fd, buf + offset, len - offset);
+    while (offset < len && ctx->running) {
+        size_t request = len - offset;
+        if (uart && request > ctx->uart_chunk) request = ctx->uart_chunk;
+        errno = 0;
+        ssize_t n = write(fd, buf + offset, request);
+        const int err = errno;
+        if (uart) {
+            pthread_mutex_lock(&ctx->stats_lock);
+            ctx->uart_write_calls++;
+            if (n > 0 && (size_t)n <= request) ctx->uart_tx_bytes += (uint64_t)n;
+            if (n == 0 || (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)))
+                ctx->uart_write_stalls++;
+            pthread_mutex_unlock(&ctx->stats_lock);
+        }
+        if ((n > 0 && (size_t)n > request) ||
+            (n < 0 && err != EINTR && err != EAGAIN && err != EWOULDBLOCK)) {
+            if (uart && ctx->running) {
+                fprintf(stderr, "pty_to_uart: write(uart) failed: device=%s request=%zu "
+                        "accepted=%zu/%zu ret=%zd errno=%d (%s)\n",
+                        ctx->uart_path, request, offset, len, n, err,
+                        n > 0 ? "invalid byte count" : (err ? strerror(err) : "errno not set"));
+            }
+            errno = n < 0 && err ? err : EIO;
+            return -1;
+        }
         if (n > 0) {
             offset += (size_t)n;
-        } else if (n == 0) {
+        } else if (n == 0 || err != EINTR) {
             sleep_brief(ZERO_READ_SLEEP_NS);
-        } else {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                sleep_brief(ZERO_READ_SLEEP_NS);
-                continue;
-            }
-            return -1;
         }
     }
     return (offset == len) ? 0 : -1;
@@ -128,13 +148,30 @@ static void *uart_to_pty_thread(void *arg)
     bridge_ctx_t *ctx = (bridge_ctx_t *)arg;
     uint8_t buf[IO_BUF_SIZE];
 
+    if (ctx->verbose_hex)
+        fprintf(stderr, "uart_to_pty: reading %s (max=%zu B)\n", ctx->uart_path, ctx->uart_chunk);
     while (ctx->running) {
-        ssize_t n = read(ctx->uart_fd, buf, sizeof(buf));
+        pthread_mutex_lock(&ctx->stats_lock);
+        ctx->uart_read_calls++;
+        pthread_mutex_unlock(&ctx->stats_lock);
+        errno = 0;
+        ssize_t n = read(ctx->uart_fd, buf, ctx->uart_chunk);
+        const int err = errno;
+        pthread_mutex_lock(&ctx->stats_lock);
+        if (n > 0 && (size_t)n <= ctx->uart_chunk) ctx->uart_rx_bytes += (uint64_t)n;
+        if (n == 0 || (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)))
+            ctx->uart_empty_reads++;
+        pthread_mutex_unlock(&ctx->stats_lock);
+        if (n > 0 && (size_t)n > ctx->uart_chunk) {
+            fprintf(stderr, "uart_to_pty: invalid read count %zd for %zu B\n", n, ctx->uart_chunk);
+            ctx->running = 0;
+            break;
+        }
         if (n > 0) {
             if (ctx->verbose_hex) {
                 dump_hex("UART->PTY", buf, n);
             }
-            if (write_all(ctx->pty_fd, buf, (size_t)n, &ctx->running) != 0) {
+            if (write_all(ctx, ctx->pty_fd, buf, (size_t)n) != 0) {
                 if (!ctx->running) {
                     break;
                 }
@@ -150,21 +187,19 @@ static void *uart_to_pty_thread(void *arg)
                 sleep_brief(5 * ZERO_READ_SLEEP_NS);
                 continue;
             }
-            pthread_mutex_lock(&ctx->stats_lock);
-            ctx->uart_rx_bytes += (uint64_t)n;
-            pthread_mutex_unlock(&ctx->stats_lock);
         } else if (n == 0) {
             /* Custom PL UART drivers may return 0 when RX FIFO is empty */
             sleep_brief(ZERO_READ_SLEEP_NS);
         } else {
-            if (errno == EINTR) {
+            if (err == EINTR) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (err == EAGAIN || err == EWOULDBLOCK) {
                 sleep_brief(ZERO_READ_SLEEP_NS);
                 continue;
             }
-            fprintf(stderr, "uart_to_pty: read(uart) failed: %s\n", strerror(errno));
+            fprintf(stderr, "uart_to_pty: read(uart) failed: ret=%zd errno=%d (%s)\n",
+                    n, err, err ? strerror(err) : "errno not set");
             pthread_mutex_lock(&ctx->stats_lock);
             ctx->uart_rx_errs++;
             pthread_mutex_unlock(&ctx->stats_lock);
@@ -186,20 +221,16 @@ static void *pty_to_uart_thread(void *arg)
             if (ctx->verbose_hex) {
                 dump_hex("PTY->UART", buf, n);
             }
-            if (write_all(ctx->uart_fd, buf, (size_t)n, &ctx->running) != 0) {
+            if (write_all(ctx, ctx->uart_fd, buf, (size_t)n) != 0) {
                 if (!ctx->running) {
                     break;
                 }
-                fprintf(stderr, "pty_to_uart: write(uart) failed: %s\n", strerror(errno));
                 pthread_mutex_lock(&ctx->stats_lock);
                 ctx->uart_tx_errs++;
                 pthread_mutex_unlock(&ctx->stats_lock);
                 sleep_brief(20 * ZERO_READ_SLEEP_NS);
                 continue;
             }
-            pthread_mutex_lock(&ctx->stats_lock);
-            ctx->uart_tx_bytes += (uint64_t)n;
-            pthread_mutex_unlock(&ctx->stats_lock);
         } else if (n == 0) {
             sleep_brief(5 * ZERO_READ_SLEEP_NS);
         } else {
@@ -265,12 +296,17 @@ static void print_stats(bridge_ctx_t *ctx)
     uint64_t tx = ctx->uart_tx_bytes;
     uint64_t rx_err = ctx->uart_rx_errs;
     uint64_t tx_err = ctx->uart_tx_errs;
+    uint64_t reads = ctx->uart_read_calls, empty = ctx->uart_empty_reads;
+    uint64_t writes = ctx->uart_write_calls, stalls = ctx->uart_write_stalls;
     pthread_mutex_unlock(&ctx->stats_lock);
 
     fprintf(stdout,
-            "[stats] uart_rx=%llu B (err=%llu) | uart_tx=%llu B (err=%llu)\n",
+            "[stats] uart_rx=%llu B (err=%llu) | uart_tx=%llu B (err=%llu)"
+            " | reads=%llu empty=%llu writes=%llu stalls=%llu\n",
             (unsigned long long)rx, (unsigned long long)rx_err,
-            (unsigned long long)tx, (unsigned long long)tx_err);
+            (unsigned long long)tx, (unsigned long long)tx_err,
+            (unsigned long long)reads, (unsigned long long)empty,
+            (unsigned long long)writes, (unsigned long long)stalls);
     fflush(stdout);
 }
 
@@ -336,13 +372,14 @@ static int create_link(bridge_ctx_t *ctx, const char *slave_path)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s -u <uart_device> [-l <symlink_path>] [-s <stats_sec>] [-v] [-h]\n"
+            "Usage: %s -u <uart_device> [-l <symlink_path>] [-s <stats_sec>] [-b <bytes>] [-v] [-h]\n"
             "\n"
             "Options:\n"
             "  -u <uart_device>   Path to custom PL UART device (e.g. /dev/pl_uart0)\n"
             "  -l <symlink_path>  Symlink pointing to PTY slave (default: %s)\n"
             "  -s <stats_sec>     Print byte counters every N seconds (default: 0=exit only)\n"
-            "  -v                 Verbose hex dump of first 32 bytes per read\n"
+            "  -b <bytes>         Max UART read/write size (1..1024, default 1024)\n"
+            "  -v                 Verbose hex dump of first 64 bytes per read\n"
             "  -h                 Show this help\n",
             prog, DEFAULT_SYMLINK_PATH);
 }
@@ -352,17 +389,28 @@ int main(int argc, char *argv[])
     bridge_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.uart_fd = -1;
+    ctx.uart_chunk = IO_BUF_SIZE;
     ctx.pty_fd = -1;
     ctx.symlink_path = DEFAULT_SYMLINK_PATH;
     ctx.running = 1;
     pthread_mutex_init(&ctx.stats_lock, NULL);
 
     int opt;
-    while ((opt = getopt(argc, argv, "u:l:s:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "u:l:s:b:vh")) != -1) {
         switch (opt) {
         case 'u':
             ctx.uart_path = optarg;
             break;
+        case 'b': {
+            char *end;
+            long bytes = strtol(optarg, &end, 10);
+            if (*end || bytes < 1 || bytes > IO_BUF_SIZE) {
+                usage(argv[0]);
+                return 1;
+            }
+            ctx.uart_chunk = (size_t)bytes;
+            break;
+        }
         case 'l':
             ctx.symlink_path = optarg;
             break;
