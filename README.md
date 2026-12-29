@@ -173,13 +173,13 @@ Kết nối PC vào Wi-Fi **`KR260-QNX-PPP`** (mật khẩu `qnxkr260`, IP ESP32
 # SSH vào KR260 với user qnxuser
 ssh qnxuser@192.168.4.1
 
-# Truyền file từ PC lên KR260 qua SCP
-scp test.bin qnxuser@192.168.4.1:/tmp/
+# Trên SoftAP, dùng cổng relay 2222 cho SCP. Với STA, dùng cổng SSH trực tiếp.
+scp -P 2222 test.bin qnxuser@192.168.4.1:/tmp/
 # (Nếu QNX không có sftp-server, thêm cờ -O để dùng giao thức SCP cổ điển)
-scp -O test.bin qnxuser@192.168.4.1:/tmp/
+scp -O -P 2222 test.bin qnxuser@192.168.4.1:/tmp/
 
 # Tải file từ KR260 về PC
-scp qnxuser@192.168.4.1:/tmp/output.log ./
+scp -P 2222 qnxuser@192.168.4.1:/tmp/output.log ./
 
 # Truy cập Web Server chạy trên KR260 (port 80)
 # Mở trình duyệt tới: http://192.168.4.1/
@@ -212,8 +212,9 @@ nếu sshd cho phép chuyển tiếp, rồi mở `http://127.0.0.1:18080/`.
 
 ### Truyền file qua cổng 2222 trên SoftAP
 
-Nếu laptop gửi file và ESP32 báo `TX stream buffer full`, thử cổng 2222.
+Khi bỏ `-P 2222`, lệnh `scp` thường dùng cổng 22 qua NAPT và bỏ qua relay.
 Khi cả Wi-Fi và PPP đã lên, log phải có `SoftAP SCP relay ready: TCP 2222 -> KR260:22`.
+Kiểm tra có thêm dòng `SCP relay connected` khi bắt đầu truyền.
 ESP32 dùng hai kết nối TCP, tạm dừng đọc từ một bên khi phía kia chưa
 nhận hết dữ liệu. SSH vẫn xác thực với KR260. Trên QNX, địa chỉ nguồn của
 phiên qua cổng 2222 là IP PPP của ESP32, mặc định `192.168.10.2`.
@@ -231,6 +232,13 @@ SSH quản trị trên cổng 22. Cổng 22 vẫn dùng NAPT trực tiếp. Đ�
 `CONFIG_BRIDGE_SCP_RELAY_PORT=0` để tắt cổng phụ, hoặc chọn cổng khác
 chưa được ánh xạ. Cổng này chỉ áp dụng cho SoftAP ở chế độ port mapping.
 
+Firmware điều tiết riêng chiều laptop → KR260 ở 80% tốc độ UART 8N1,
+tương đương 73728 B/s dữ liệu TCP tại 921600 baud, trước khi trừ overhead SSH.
+Relay tạm dừng upload khi hàng đợi PPP TX đạt 1/4 và cho phép gửi tiếp
+khi giảm xuống 1/8. Chiều tải về vẫn hoạt động khi upload bị tạm dừng.
+Xem `TX_drop_delta` cuối phiên để biết số byte ESP32 bỏ trên toàn đường
+PPP trong thời gian đó, bao gồm cả lưu lượng khác nếu có.
+
 Khi so sánh, ghi lại mức tăng của `TX_drop` trong từng lần chạy. Bộ đếm
 tích lũy suốt lần khởi động. Nếu `link_up_count` tăng mà không có dòng
 `BOOT reset_reason` mới, PPP đã báo UP thêm lần nữa trong cùng lần chạy.
@@ -242,9 +250,10 @@ Xem log `PPP down` và các dòng ngay trước đó để xác định nguyên 
 với Python 3 và OpenSSH. Thay `qnxuser` bằng tài khoản đang dùng.
 
 ```powershell
-python tools/bench_scp.py qnxuser@192.168.4.1
+python tools/bench_scp.py -P 22 qnxuser@192.168.4.1
 ```
 
+Công cụ mặc định dùng cổng 2222. Thêm `-P 22` như trên để đo qua NAPT.
 Công cụ tạo file ngẫu nhiên 2 MiB, tải lên `/tmp` trên KR260, tải ngược lại,
 so sánh từng byte và gọi SSH xóa file thử. Có thể cần nhập mật khẩu 3 lần.
 Nếu không có SFTP, thêm `-O`. Khi không lấy được thời gian từ OpenSSH, kết quả

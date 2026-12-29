@@ -20,6 +20,7 @@ typedef struct {
     uint32_t rx_ring_full;
     uint32_t rx_drop_bytes;
     uint32_t tx_drop_bytes;
+    uint32_t tx_queued_bytes;
 } pppos_status_t;
 
 /**

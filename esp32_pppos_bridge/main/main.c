@@ -47,7 +47,9 @@ static void update_forwarding_locked(void)
 #if CONFIG_BRIDGE_FWD_MODE_PORTMAP
         ESP_LOGI(TAG, "=== BRIDGE READY ===");
         ESP_LOGI(TAG, "  SSH : ssh -p %d qnxuser@%s", CONFIG_BRIDGE_FWD_SSH_EXT_PORT, wifi_str);
+#if !CONFIG_BRIDGE_SCP_RELAY_PORT
         ESP_LOGI(TAG, "  SCP : scp -P %d <file> qnxuser@%s:/tmp/", CONFIG_BRIDGE_FWD_SSH_EXT_PORT, wifi_str);
+#endif
         ESP_LOGI(TAG, "  HTTP: http://%s:%d/", wifi_str, CONFIG_BRIDGE_FWD_HTTP_EXT_PORT);
 #if CONFIG_BRIDGE_FWD_ENABLE_EXTRA_PORT
         ESP_LOGI(TAG, "  TCP : %s:%d -> %s:%d", wifi_str, CONFIG_BRIDGE_FWD_EXTRA_EXT_PORT,
@@ -67,6 +69,10 @@ static void update_forwarding_locked(void)
 static void on_wifi_ip(bool up, uint32_t ip_nbo)
 {
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    if (up && s_wifi_ready && ip_nbo == s_wifi_ip_nbo) {
+        xSemaphoreGive(s_state_lock);
+        return;
+    }
     s_wifi_ready = up;
     s_wifi_ip_nbo = ip_nbo;
     update_forwarding_locked();
@@ -76,6 +82,13 @@ static void on_wifi_ip(bool up, uint32_t ip_nbo)
 static void on_ppp_link(bool up, uint32_t our_ip_nbo, uint32_t peer_ip_nbo)
 {
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    /* A repeated IPCP UP notification used to tear down the active relay
+     * and remove all port maps even if there was no intervening DOWN. */
+    if (up && s_ppp_ready && our_ip_nbo == s_ppp_our_ip_nbo && peer_ip_nbo == s_kr260_ip_nbo) {
+        ESP_LOGW(TAG, "Repeated PPP UP with unchanged addresses, keeping active sessions");
+        xSemaphoreGive(s_state_lock);
+        return;
+    }
     s_ppp_ready = up;
     s_ppp_our_ip_nbo = our_ip_nbo;
     s_kr260_ip_nbo = peer_ip_nbo;
@@ -104,6 +117,9 @@ static void status_monitor_task(void *arg)
         prev_rx = st.rx_bytes;
         prev_tx = st.tx_bytes;
 
+#if CONFIG_BRIDGE_SCP_RELAY_PORT
+        ESP_LOGI(TAG, "SCP relay TCP %d: %s", CONFIG_BRIDGE_SCP_RELAY_PORT, scp_relay_state());
+#endif
         ESP_LOGI(TAG, "Status: Wi-Fi=%s PPP=%s | UART RX=%lu B (%lu B/s) TX=%lu B (%lu B/s)"
                       " | totals: RX_overflow=%lu RX_full=%lu RX_drop=%lu B TX_drop=%lu B",
                  s_wifi_ready ? "UP" : "DOWN",
@@ -120,6 +136,11 @@ void app_main(void)
     ESP_LOGI(TAG, "================================================");
     ESP_LOGI(TAG, "  ESP32 Wi-Fi <-> PPPoS Bridge for KR260 QNX 8.0");
     ESP_LOGI(TAG, "BOOT reset_reason=%d", (int)esp_reset_reason());
+#if CONFIG_BRIDGE_SCP_RELAY_PORT
+    ESP_LOGI(TAG, "SCP relay enabled: SoftAP TCP %d -> KR260:22", CONFIG_BRIDGE_SCP_RELAY_PORT);
+#else
+    ESP_LOGW(TAG, "SCP relay disabled in this build (check SoftAP, port mapping and relay port)");
+#endif
     ESP_LOGI(TAG, "================================================");
 
     esp_err_t ret = nvs_flash_init();

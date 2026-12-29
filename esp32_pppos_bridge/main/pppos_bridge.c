@@ -437,6 +437,7 @@ void pppos_bridge_get_status(pppos_status_t *out)
     out->rx_ring_full = s_rx_ring_full;
     out->rx_drop_bytes = s_rx_drop_bytes;
     out->tx_drop_bytes = s_tx_drop_bytes;
+    out->tx_queued_bytes = s_tx_stream ? (uint32_t)xStreamBufferBytesAvailable(s_tx_stream) : 0;
 }
 
 struct netif *pppos_bridge_get_netif(void)

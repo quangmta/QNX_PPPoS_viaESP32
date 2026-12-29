@@ -32,7 +32,7 @@ def transfer(label, command, size):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", help="SSH login, e.g. qnxuser@192.168.4.1")
-    parser.add_argument("-P", type=int, default=22, help="External SSH port")
+    parser.add_argument("-P", type=int, default=2222, help="SoftAP relay (2222) or direct SSH (-P 22)")
     parser.add_argument("-O", action="store_true", help="Use legacy SCP instead of SFTP")
     parser.add_argument("--mib", type=int, choices=range(1, 17), default=2)
     parser.add_argument("--limit", type=int, help="Optional scp bandwidth limit in Kbit/s")
@@ -55,7 +55,8 @@ def main():
         src = Path(folder, "upload.bin")
         dst = Path(folder, "download.bin")
         src.write_bytes(os.urandom(size))
-        print(f"Testing {args.mib} MiB via {endpoint}. SSH may ask for a password three times.")
+        print(f"Testing {args.mib} MiB via {endpoint} on TCP port {args.P}. "
+              "SSH may ask for a password three times.", flush=True)
         try:
             transfer("Laptop -> KR260", [*scp, str(src), endpoint], size)
             transfer("KR260 -> laptop", [*scp, endpoint, str(dst)], size)
