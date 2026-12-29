@@ -11,6 +11,7 @@ idf_component_register(
         "wifi_manager.c"
         "pppos_bridge.c"
         "nat_portmap.c"
+        "scp_relay.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_wifi

@@ -100,7 +100,12 @@ fi
 mkdir -p /var/run
 
 echo "[1/3] Starting uart_pty_bridge: $UART_DEV <-> $SYMLINK_PATH ..."
-"$BRIDGE_BIN" -u "$UART_DEV" -l "$SYMLINK_PATH" -s 10 "$@" >"$BRIDGE_LOG" 2>&1 &
+# Some QNX shells treat "$@" as unset under set -u when no options remain.
+if [ "$#" -gt 0 ]; then
+    "$BRIDGE_BIN" -u "$UART_DEV" -l "$SYMLINK_PATH" -s 10 "$@" >"$BRIDGE_LOG" 2>&1 &
+else
+    "$BRIDGE_BIN" -u "$UART_DEV" -l "$SYMLINK_PATH" -s 10 >"$BRIDGE_LOG" 2>&1 &
+fi
 BRIDGE_PID=$!
 echo "$BRIDGE_PID" > "$BRIDGE_PID_FILE"
 

@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -11,6 +12,7 @@
 
 #include "nat_portmap.h"
 #include "pppos_bridge.h"
+#include "scp_relay.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "main";
@@ -24,6 +26,9 @@ static uint32_t s_kr260_ip_nbo = 0;
 
 static void update_forwarding_locked(void)
 {
+#if CONFIG_BRIDGE_SCP_RELAY_PORT
+    scp_relay_update(s_wifi_ip_nbo, s_ppp_our_ip_nbo, s_kr260_ip_nbo);
+#endif
     if (s_wifi_ready && s_ppp_ready) {
         esp_err_t err = nat_portmap_apply(pppos_bridge_get_netif(),
                                           s_wifi_ip_nbo, s_ppp_our_ip_nbo, s_kr260_ip_nbo);
@@ -114,6 +119,7 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "================================================");
     ESP_LOGI(TAG, "  ESP32 Wi-Fi <-> PPPoS Bridge for KR260 QNX 8.0");
+    ESP_LOGI(TAG, "BOOT reset_reason=%d", (int)esp_reset_reason());
     ESP_LOGI(TAG, "================================================");
 
     esp_err_t ret = nvs_flash_init();

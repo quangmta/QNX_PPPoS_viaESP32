@@ -26,6 +26,7 @@ static const char *TAG = "pppos_bridge";
 #define UART_EVT_QUEUE_LEN 32
 #define UART_RX_CHUNK_SIZE 512
 #define UART_TX_CHUNK_SIZE 512
+#define TX_SMALL_PACKET_RESERVE 512U
 
 static ppp_pcb *s_ppp = NULL;
 static struct netif s_ppp_netif;
@@ -65,7 +66,10 @@ static u32_t pppos_output_cb(ppp_pcb *pcb, u8_t *data, u32_t len, void *ctx)
 
     /* The TCP/IP task is the only writer. Avoid queuing a partial lwIP
      * output chunk on overload: lwIP treats a short write as a failed frame. */
-    if (xStreamBufferSpacesAvailable(s_tx_stream) < (size_t)len) {
+    /* Leave room for short writes (LCP echo, TCP ACKs) during bulk NAPT
+     * bursts. This is headroom, not a separate priority queue. */
+    size_t reserve = len > TX_SMALL_PACKET_RESERVE ? TX_SMALL_PACKET_RESERVE : 0;
+    if (xStreamBufferSpacesAvailable(s_tx_stream) < (size_t)len + reserve) {
         s_tx_drop_bytes += len;
         return 0;
     }
@@ -79,8 +83,15 @@ static u32_t pppos_output_cb(ppp_pcb *pcb, u8_t *data, u32_t len, void *ctx)
 /* NOTE: Runs inside lwIP tcpip_thread - keep non-blocking! */
 static void ppp_status_cb(ppp_pcb *pcb, int err_code, void *ctx)
 {
+    static unsigned link_ups;
     (void)ctx;
     struct netif *pppif = ppp_netif(pcb);
+    if (err_code != PPPERR_NONE) {
+        ESP_LOGW(TAG, "PPP down: error=%d, TX_drop=%lu B, TX queue=%u/%u B",
+                 err_code, (unsigned long)s_tx_drop_bytes,
+                 (unsigned)xStreamBufferBytesAvailable(s_tx_stream),
+                 (unsigned)CONFIG_BRIDGE_PPP_TX_STREAM_SIZE);
+    }
 
     switch (err_code) {
     case PPPERR_NONE: {
@@ -99,8 +110,9 @@ static void ppp_status_cb(ppp_pcb *pcb, int err_code, void *ctx)
         ip4addr_ntoa_r(&gw_ip, gw_str, sizeof(gw_str));
         ip4addr_ntoa_r(&nm_ip, nm_str, sizeof(nm_str));
 
-        ESP_LOGI(TAG, "PPP connected! ESP32=%s Peer(KR260)=%s Netmask=%s MTU=%u",
-                 our_str, gw_str, nm_str, (unsigned)pppif->mtu);
+        ++link_ups;
+        ESP_LOGI(TAG, "PPP connected! ESP32=%s Peer(KR260)=%s Netmask=%s MTU=%u link_up_count=%u",
+                 our_str, gw_str, nm_str, (unsigned)pppif->mtu, link_ups);
 
         xEventGroupSetBits(s_evt_group, PPP_EVT_UP);
         break;

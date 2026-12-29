@@ -210,6 +210,34 @@ nếu sshd cho phép chuyển tiếp, rồi mở `http://127.0.0.1:18080/`.
 
 ## 5. Đo và tối ưu SCP
 
+### Truyền file qua cổng 2222 trên SoftAP
+
+Nếu laptop gửi file và ESP32 báo `TX stream buffer full`, thử cổng 2222.
+Khi cả Wi-Fi và PPP đã lên, log phải có `SoftAP SCP relay ready: TCP 2222 -> KR260:22`.
+ESP32 dùng hai kết nối TCP, tạm dừng đọc từ một bên khi phía kia chưa
+nhận hết dữ liệu. SSH vẫn xác thực với KR260. Trên QNX, địa chỉ nguồn của
+phiên qua cổng 2222 là IP PPP của ESP32, mặc định `192.168.10.2`.
+
+```powershell
+scp -P 2222 test.bin qnxuser@192.168.4.1:/tmp/
+scp -P 2222 qnxuser@192.168.4.1:/tmp/test.bin ./test-return.bin
+python tools/bench_scp.py -P 2222 qnxuser@192.168.4.1
+```
+
+Chạy lần lượt. Nếu dùng SCP cổ điển, thêm `-O`. Lần đầu dùng cổng 2222,
+đối chiếu fingerprint với máy KR260 đã xác minh. Cổng này phục vụ một
+phiên mỗi lần và đóng sau 120 giây không truyền dữ liệu. Có thể giữ phiên
+SSH quản trị trên cổng 22. Cổng 22 vẫn dùng NAPT trực tiếp. Đặt
+`CONFIG_BRIDGE_SCP_RELAY_PORT=0` để tắt cổng phụ, hoặc chọn cổng khác
+chưa được ánh xạ. Cổng này chỉ áp dụng cho SoftAP ở chế độ port mapping.
+
+Khi so sánh, ghi lại mức tăng của `TX_drop` trong từng lần chạy. Bộ đếm
+tích lũy suốt lần khởi động. Nếu `link_up_count` tăng mà không có dòng
+`BOOT reset_reason` mới, PPP đã báo UP thêm lần nữa trong cùng lần chạy.
+Xem log `PPP down` và các dòng ngay trước đó để xác định nguyên nhân.
+
+### Đo đối chứng qua cổng 22
+
 Để so sánh trước và sau khi cập nhật, trên laptop chạy từ thư mục gốc dự án
 với Python 3 và OpenSSH. Thay `qnxuser` bằng tài khoản đang dùng.
 

@@ -150,6 +150,17 @@ menu "QNX PPPoS Bridge Configuration"
             default 22
             depends on BRIDGE_FWD_MODE_PORTMAP
 
+        config BRIDGE_SCP_RELAY_PORT
+            int "SoftAP TCP relay to KR260 SSH (0 disables)"
+            range 0 65535
+            default 2222
+            depends on BRIDGE_FWD_MODE_PORTMAP && BRIDGE_WIFI_MODE_AP
+            help
+                One file transfer at a time. Independent TCP windows let the
+                PPP link pace the Wi-Fi sender. SSH still terminates on KR260,
+                which sees the ESP32 PPP address as the client IP. Use a port
+                different from the direct port maps.
+
         config BRIDGE_FWD_HTTP_EXT_PORT
             int "External TCP Port -> KR260 HTTP (port 80)"
             range 1 65535
